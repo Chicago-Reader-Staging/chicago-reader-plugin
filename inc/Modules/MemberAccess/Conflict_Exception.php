@@ -1,6 +1,6 @@
 <?php
 /**
- * A case that needs Ja, not a retry.
+ * Member Access conflict.
  *
  * @package ChicagoReader
  */
@@ -10,6 +10,10 @@ namespace ChicagoReader\Modules\MemberAccess;
 defined( 'ABSPATH' ) || exit;
 
 /**
- * Thrown for conflicts: recorded and reported, never retried.
+ * A case a person has to resolve, such as a checkout email that belongs to an editor's account.
+ *
+ * Retrying cannot fix a conflict, so the worker records it, emails the alert address and marks
+ * the event done instead of retrying it.
  */
-class Conflict_Exception extends \Exception {}
+final class Conflict_Exception extends \Exception {
+}

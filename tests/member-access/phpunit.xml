@@ -1,4 +1,0 @@
-<?xml version="1.0"?>
-<phpunit bootstrap="bootstrap.php" colors="false">
-	<testsuites><testsuite name="member-access"><directory>.</directory></testsuite></testsuites>
-</phpunit>

@@ -1,6 +1,6 @@
 <?php
 /**
- * Member Access database tables: events, customer mapping, locks, log.
+ * Member Access tables.
  *
  * @package ChicagoReader
  */
@@ -10,213 +10,289 @@ namespace ChicagoReader\Modules\MemberAccess;
 defined( 'ABSPATH' ) || exit;
 
 /**
- * Table access. All writes use prepared statements.
+ * Store Class.
+ *
+ * Four tables, written only through prepared statements:
+ *
+ * - events: one row per Stripe event, keyed by its ID, so a resent event is recognized and a
+ *   finished one is never run twice. The state and lease let a job that stopped mid-way (PHP
+ *   timeout, deploy) be picked up again once its lease runs out.
+ * - customers: Stripe Customer to WordPress user. Rows are added, never overwritten, so one
+ *   reader can hold several Stripe Customers (a second checkout makes a second Customer).
+ * - locks: one row per Stripe Customer while a job changes that member, so a webhook and the
+ *   daily reconciliation never create two subscriptions for one member.
+ * - log: what the module did and why, without secrets or request bodies.
  */
-class Store {
-
-	const SCHEMA_VERSION = '1';
-	const SCHEMA_OPTION  = 'cr_member_access_schema';
-
-	/** Event states. */
-	const QUEUED     = 'queued';
-	const PROCESSING = 'processing';
-	const SUCCEEDED  = 'succeeded';
-	const FAILED     = 'failed';
-	const DEAD       = 'dead';
+final class Store {
+	/**
+	 * Prefix of the table names, after the WordPress table prefix.
+	 */
+	const TABLE_PREFIX = 'chicago_reader_member_access_';
 
 	/**
-	 * Table name.
-	 *
-	 * @param string $name Short name: events, customers, locks, log.
-	 * @return string
+	 * Schema version. Raise it with any change to the CREATE TABLE statements.
 	 */
-	public static function table( $name ) {
-		global $wpdb;
-		return $wpdb->prefix . 'cr_ma_' . $name;
+	const TABLE_VERSION = '1.0';
+
+	/**
+	 * Option recording the schema version the tables were last brought up to.
+	 */
+	const TABLE_VERSION_OPTION = '_chicago_reader_member_access_table_version';
+
+	/**
+	 * Transient that holds back a failed table creation for an hour.
+	 */
+	const CREATION_RETRY_AFTER = 'chicago_reader_member_access_table_creation_retry_after';
+
+	/**
+	 * Header for Newspack\Logger lines.
+	 */
+	const LOGGER_HEADER = 'CHICAGO-READER-MEMBER-ACCESS';
+
+	/**
+	 * The event is recorded and waiting for the worker.
+	 */
+	const STATE_QUEUED = 'queued';
+
+	/**
+	 * A worker holds the event's lease.
+	 */
+	const STATE_PROCESSING = 'processing';
+
+	/**
+	 * The event was handled.
+	 */
+	const STATE_SUCCEEDED = 'succeeded';
+
+	/**
+	 * The last attempt failed and a retry is scheduled.
+	 */
+	const STATE_FAILED = 'failed';
+
+	/**
+	 * Every attempt failed: the event is on the failed-events list.
+	 */
+	const STATE_DEAD = 'dead';
+
+	/**
+	 * Initialize hooks.
+	 */
+	public static function init() {
+		add_action( 'init', [ __CLASS__, 'maybe_create_tables' ] );
 	}
 
 	/**
-	 * Create or update tables when the schema version changes.
+	 * Full name of one of the tables.
 	 *
-	 * @return void
+	 * @param string $name events, customers, locks or log.
+	 *
+	 * @return string
 	 */
-	public static function maybe_install() {
-		if ( get_option( self::SCHEMA_OPTION ) === self::SCHEMA_VERSION ) {
+	public static function get_table_name( string $name ): string {
+		global $wpdb;
+		return $wpdb->prefix . self::TABLE_PREFIX . $name;
+	}
+
+	/**
+	 * Create or update the tables when the stored schema version differs.
+	 *
+	 * The version is recorded only once every table exists, so a failed creation is retried
+	 * instead of leaving every write to fail. It is retried hourly, not on every request: a
+	 * database user without CREATE refuses it each time.
+	 */
+	public static function maybe_create_tables() {
+		if ( self::TABLE_VERSION === get_option( self::TABLE_VERSION_OPTION ) ) {
 			return;
 		}
+		if ( get_transient( self::CREATION_RETRY_AFTER ) ) {
+			return;
+		}
+
 		global $wpdb;
+		$charset_collate = $wpdb->get_charset_collate();
+		$events          = self::get_table_name( 'events' );
+		$customers       = self::get_table_name( 'customers' );
+		$locks           = self::get_table_name( 'locks' );
+		$log             = self::get_table_name( 'log' );
+
+		// The dbDelta parser needs two spaces after PRIMARY KEY and no spaces
+		// inside index column lists, or it re-adds the indexes on every run.
+		$sql = [
+			"CREATE TABLE {$events} (
+				event_id varchar(255) NOT NULL,
+				event_type varchar(100) NOT NULL,
+				object_id varchar(255) NOT NULL DEFAULT '',
+				state varchar(20) NOT NULL,
+				attempts int(10) unsigned NOT NULL DEFAULT 0,
+				lease_until datetime DEFAULT NULL,
+				last_error text DEFAULT NULL,
+				created_at datetime NOT NULL,
+				updated_at datetime NOT NULL,
+				PRIMARY KEY  (event_id(191)),
+				KEY state (state,updated_at)
+			) {$charset_collate};",
+			"CREATE TABLE {$customers} (
+				id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+				stripe_account varchar(100) NOT NULL,
+				customer_id varchar(100) NOT NULL,
+				user_id bigint(20) unsigned NOT NULL,
+				created_at datetime NOT NULL,
+				PRIMARY KEY  (id),
+				UNIQUE KEY account_customer (stripe_account,customer_id),
+				KEY user_id (user_id)
+			) {$charset_collate};",
+			"CREATE TABLE {$locks} (
+				lock_key varchar(191) NOT NULL,
+				lease_until datetime NOT NULL,
+				PRIMARY KEY  (lock_key)
+			) {$charset_collate};",
+			"CREATE TABLE {$log} (
+				id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+				logged_at datetime NOT NULL,
+				source varchar(255) NOT NULL DEFAULT '',
+				customer_id varchar(100) NOT NULL DEFAULT '',
+				subscription_id varchar(100) NOT NULL DEFAULT '',
+				user_id bigint(20) unsigned NOT NULL DEFAULT 0,
+				outcome varchar(50) NOT NULL,
+				detail text DEFAULT NULL,
+				PRIMARY KEY  (id),
+				KEY outcome (outcome,id),
+				KEY logged_at (logged_at)
+			) {$charset_collate};",
+		];
+
 		require_once ABSPATH . 'wp-admin/includes/upgrade.php';
-		$charset = $wpdb->get_charset_collate();
-		$events  = self::table( 'events' );
-		$cust    = self::table( 'customers' );
-		$locks   = self::table( 'locks' );
-		$log     = self::table( 'log' );
+		dbDelta( $sql );
 
-		dbDelta(
-			"CREATE TABLE $events (
-			event_id varchar(255) NOT NULL,
-			event_type varchar(100) NOT NULL,
-			object_id varchar(255) NOT NULL DEFAULT '',
-			state varchar(20) NOT NULL,
-			attempts int unsigned NOT NULL DEFAULT 0,
-			lease_until datetime NULL,
-			last_error text NULL,
-			created_at datetime NOT NULL,
-			updated_at datetime NOT NULL,
-			PRIMARY KEY  (event_id),
-			KEY state (state)
-		) $charset;" 
-		);
-
-		dbDelta(
-			"CREATE TABLE $cust (
-			id bigint unsigned NOT NULL AUTO_INCREMENT,
-			stripe_account varchar(255) NOT NULL,
-			customer_id varchar(255) NOT NULL,
-			user_id bigint unsigned NOT NULL,
-			created_at datetime NOT NULL,
-			PRIMARY KEY  (id),
-			UNIQUE KEY account_customer (stripe_account(100),customer_id(100)),
-			KEY user_id (user_id)
-		) $charset;" 
-		);
-
-		dbDelta(
-			"CREATE TABLE $locks (
-			lock_key varchar(191) NOT NULL,
-			lease_until datetime NOT NULL,
-			PRIMARY KEY  (lock_key)
-		) $charset;" 
-		);
-
-		dbDelta(
-			"CREATE TABLE $log (
-			id bigint unsigned NOT NULL AUTO_INCREMENT,
-			logged_at datetime NOT NULL,
-			source varchar(255) NOT NULL DEFAULT '',
-			customer_id varchar(255) NOT NULL DEFAULT '',
-			subscription_id varchar(255) NOT NULL DEFAULT '',
-			user_id bigint unsigned NOT NULL DEFAULT 0,
-			outcome varchar(50) NOT NULL,
-			detail text NULL,
-			PRIMARY KEY  (id),
-			KEY outcome (outcome),
-			KEY logged_at (logged_at)
-		) $charset;" 
-		);
-
-		update_option( self::SCHEMA_OPTION, self::SCHEMA_VERSION, false );
+		foreach ( [ $events, $customers, $locks, $log ] as $table ) {
+			if ( $table !== $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $table ) ) ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+				set_transient( self::CREATION_RETRY_AFTER, 1, HOUR_IN_SECONDS );
+				self::logger( 'Could not create table ' . $table );
+				return;
+			}
+		}
+		update_option( self::TABLE_VERSION_OPTION, self::TABLE_VERSION, false );
 	}
 
 	/**
 	 * Current UTC time in MySQL format.
 	 *
 	 * @param int $offset Seconds from now.
+	 *
 	 * @return string
 	 */
-	public static function now( $offset = 0 ) {
+	public static function now( int $offset = 0 ): string {
 		return gmdate( 'Y-m-d H:i:s', time() + $offset );
 	}
 
 	/**
-	 * Record a verified event. Returns the action to take: 'queue', 'skip' (already
-	 * succeeded or being processed) or 'requeue' (failed earlier, Stripe resent it).
+	 * Record a verified event.
 	 *
 	 * @param string $event_id   Stripe event ID.
 	 * @param string $event_type Stripe event type.
-	 * @param string $object_id  ID of the event's object.
-	 * @return string
+	 * @param string $object_id  ID of the object the worker reads from Stripe.
+	 *
+	 * @return string `queue` for a new event, `requeue` for one that failed and Stripe resent,
+	 *                `skip` for one that succeeded or is being processed.
 	 */
-	public static function receive_event( $event_id, $event_type, $object_id ) {
+	public static function receive_event( string $event_id, string $event_type, string $object_id ): string {
 		global $wpdb;
-		$table    = self::table( 'events' );
-		$inserted = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO $table (event_id, event_type, object_id, state, attempts, created_at, updated_at) VALUES (%s, %s, %s, %s, 0, %s, %s)", $event_id, $event_type, $object_id, self::QUEUED, self::now(), self::now() ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$table = self::get_table_name( 'events' );
+
+		$inserted = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$table} (event_id, event_type, object_id, state, attempts, created_at, updated_at) VALUES (%s, %s, %s, %s, 0, %s, %s)", $event_id, $event_type, $object_id, self::STATE_QUEUED, self::now(), self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		if ( $inserted ) {
 			return 'queue';
 		}
-		$state = $wpdb->get_var( $wpdb->prepare( "SELECT state FROM $table WHERE event_id = %s", $event_id ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		if ( in_array( $state, array( self::FAILED, self::DEAD ), true ) ) {
-			$wpdb->query( $wpdb->prepare( "UPDATE $table SET state = %s, attempts = 0, updated_at = %s WHERE event_id = %s", self::QUEUED, self::now(), $event_id ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+
+		$state = $wpdb->get_var( $wpdb->prepare( "SELECT state FROM {$table} WHERE event_id = %s", $event_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		if ( in_array( $state, [ self::STATE_FAILED, self::STATE_DEAD ], true ) ) {
+			$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET state = %s, attempts = 0, updated_at = %s WHERE event_id = %s", self::STATE_QUEUED, self::now(), $event_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 			return 'requeue';
 		}
 		return 'skip';
 	}
 
 	/**
-	 * Claim an event for processing with a lease. A processing row whose lease ran
-	 * out (PHP stopped mid-job) can be claimed again.
+	 * Claim an event for processing with a lease.
+	 *
+	 * The UPDATE is the claim: only one worker's UPDATE can match, so two workers never run the
+	 * same event. A processing row whose lease ran out can be claimed again.
 	 *
 	 * @param string $event_id Event ID.
 	 * @param int    $lease    Lease length in seconds.
-	 * @return array|null The claimed row, or null if someone else holds it or it is done.
+	 *
+	 * @return array|null The claimed row, or null when it is done or another worker holds it.
 	 */
-	public static function claim_event( $event_id, $lease = 300 ) {
+	public static function claim_event( string $event_id, int $lease = 300 ): ?array {
 		global $wpdb;
-		$table   = self::table( 'events' );
-		$claimed = $wpdb->query( $wpdb->prepare( "UPDATE $table SET state = %s, lease_until = %s, attempts = attempts + 1, updated_at = %s WHERE event_id = %s AND ( state IN (%s, %s) OR ( state = %s AND lease_until < %s ) )", self::PROCESSING, self::now( $lease ), self::now(), $event_id, self::QUEUED, self::FAILED, self::PROCESSING, self::now() ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$table = self::get_table_name( 'events' );
+
+		$claimed = $wpdb->query( $wpdb->prepare( "UPDATE {$table} SET state = %s, lease_until = %s, attempts = attempts + 1, updated_at = %s WHERE event_id = %s AND ( state IN (%s, %s) OR ( state = %s AND lease_until < %s ) )", self::STATE_PROCESSING, self::now( $lease ), self::now(), $event_id, self::STATE_QUEUED, self::STATE_FAILED, self::STATE_PROCESSING, self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		if ( ! $claimed ) {
 			return null;
 		}
-		return $wpdb->get_row( $wpdb->prepare( "SELECT * FROM $table WHERE event_id = %s", $event_id ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		return $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$table} WHERE event_id = %s", $event_id ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 
 	/**
-	 * Set an event's final or retry state.
+	 * Set an event's state after an attempt.
 	 *
 	 * @param string      $event_id Event ID.
 	 * @param string      $state    New state.
-	 * @param string|null $error    Error text, never containing secrets.
-	 * @return void
+	 * @param string|null $error    Error text, already free of secrets.
 	 */
-	public static function finish_event( $event_id, $state, $error = null ) {
+	public static function finish_event( string $event_id, string $state, ?string $error = null ): void {
 		global $wpdb;
-		$wpdb->update(
-			self::table( 'events' ),
-			array(
+		$wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			self::get_table_name( 'events' ),
+			[
 				'state'       => $state,
 				'lease_until' => null,
 				'last_error'  => $error,
 				'updated_at'  => self::now(),
-			),
-			array( 'event_id' => $event_id )
+			],
+			[ 'event_id' => $event_id ]
 		);
 	}
 
 	/**
-	 * Events on the failed-events list.
+	 * Events on the failed-events list, newest first.
 	 *
-	 * @param int $limit Max rows.
+	 * @param int $limit Most rows to return.
+	 *
 	 * @return array
 	 */
-	public static function dead_events( $limit = 50 ) {
+	public static function get_dead_events( int $limit = 50 ): array {
 		global $wpdb;
-		$table = self::table( 'events' );
-		return $wpdb->get_results( $wpdb->prepare( "SELECT event_id, event_type, object_id, attempts, last_error, updated_at FROM $table WHERE state = %s ORDER BY updated_at DESC LIMIT %d", self::DEAD, $limit ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$table = self::get_table_name( 'events' );
+		return $wpdb->get_results( $wpdb->prepare( "SELECT event_id, event_type, object_id, attempts, last_error, updated_at FROM {$table} WHERE state = %s ORDER BY updated_at DESC LIMIT %d", self::STATE_DEAD, $limit ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 
 	/**
-	 * Take a lock row with a lease. Returns false if someone else holds a live lease.
+	 * Take a lock with a lease.
+	 *
+	 * An expired lease is cleared first, so a lock left by a stopped job frees itself.
 	 *
 	 * @param string $key   Lock key.
-	 * @param int    $lease Seconds.
-	 * @return bool
+	 * @param int    $lease Lease length in seconds.
+	 *
+	 * @return bool False when another job holds a live lease.
 	 */
-	public static function lock( $key, $lease = 120 ) {
+	public static function lock( string $key, int $lease = 120 ): bool {
 		global $wpdb;
-		$table = self::table( 'locks' );
-		$wpdb->query( $wpdb->prepare( "DELETE FROM $table WHERE lock_key = %s AND lease_until < %s", $key, self::now() ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		return (bool) $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO $table (lock_key, lease_until) VALUES (%s, %s)", $key, self::now( $lease ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$table = self::get_table_name( 'locks' );
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE lock_key = %s AND lease_until < %s", $key, self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		return (bool) $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$table} (lock_key, lease_until) VALUES (%s, %s)", $key, self::now( $lease ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 
 	/**
 	 * Release a lock.
 	 *
 	 * @param string $key Lock key.
-	 * @return void
 	 */
-	public static function unlock( $key ) {
+	public static function unlock( string $key ): void {
 		global $wpdb;
-		$wpdb->delete( self::table( 'locks' ), array( 'lock_key' => $key ) );
+		$wpdb->delete( self::get_table_name( 'locks' ), [ 'lock_key' => $key ] ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 	}
 
 	/**
@@ -224,92 +300,89 @@ class Store {
 	 *
 	 * @param string $account     Stripe account ID.
 	 * @param string $customer_id Stripe Customer ID.
-	 * @return int User ID or 0.
+	 *
+	 * @return int User ID, or 0.
 	 */
-	public static function user_for_customer( $account, $customer_id ) {
+	public static function get_user_for_customer( string $account, string $customer_id ): int {
 		global $wpdb;
-		$table = self::table( 'customers' );
-		return (int) $wpdb->get_var( $wpdb->prepare( "SELECT user_id FROM $table WHERE stripe_account = %s AND customer_id = %s", $account, $customer_id ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$table = self::get_table_name( 'customers' );
+		return (int) $wpdb->get_var( $wpdb->prepare( "SELECT user_id FROM {$table} WHERE stripe_account = %s AND customer_id = %s", $account, $customer_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 
 	/**
-	 * Add a mapping row. Rows are added, never overwritten.
+	 * Map a Stripe Customer to a user. An existing row for the Customer is kept as it is.
 	 *
 	 * @param string $account     Stripe account ID.
 	 * @param string $customer_id Stripe Customer ID.
 	 * @param int    $user_id     WordPress user ID.
-	 * @return void
 	 */
-	public static function map_customer( $account, $customer_id, $user_id ) {
+	public static function map_customer( string $account, string $customer_id, int $user_id ): void {
 		global $wpdb;
-		$table = self::table( 'customers' );
-		$wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO $table (stripe_account, customer_id, user_id, created_at) VALUES (%s, %s, %d, %s)", $account, $customer_id, $user_id, self::now() ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$table = self::get_table_name( 'customers' );
+		$wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$table} (stripe_account, customer_id, user_id, created_at) VALUES (%s, %s, %d, %s)", $account, $customer_id, $user_id, self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 
 	/**
-	 * Stripe Customer IDs mapped to a user.
+	 * Write a log row, and a Newspack\Logger line when NEWSPACK_LOG_LEVEL is set.
 	 *
-	 * @param string $account Stripe account ID.
-	 * @param int    $user_id User ID.
-	 * @return string[]
-	 */
-	public static function customers_for_user( $account, $user_id ) {
-		global $wpdb;
-		$table = self::table( 'customers' );
-		return $wpdb->get_col( $wpdb->prepare( "SELECT customer_id FROM $table WHERE stripe_account = %s AND user_id = %d", $account, $user_id ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-	}
-
-	/**
-	 * Write a log row. Never pass secrets or full request bodies.
+	 * Never pass secrets or request bodies.
 	 *
 	 * @param string $outcome Short outcome code.
 	 * @param array  $context source, customer_id, subscription_id, user_id, detail.
-	 * @return void
 	 */
-	public static function log( $outcome, array $context = array() ) {
+	public static function log( string $outcome, array $context = [] ): void {
 		global $wpdb;
-		$wpdb->insert(
-			self::table( 'log' ),
-			array(
-				'logged_at'       => self::now(),
-				'source'          => substr( (string) ( $context['source'] ?? '' ), 0, 255 ),
-				'customer_id'     => (string) ( $context['customer_id'] ?? '' ),
-				'subscription_id' => (string) ( $context['subscription_id'] ?? '' ),
-				'user_id'         => (int) ( $context['user_id'] ?? 0 ),
-				'outcome'         => $outcome,
-				'detail'          => isset( $context['detail'] ) ? substr( (string) $context['detail'], 0, 2000 ) : null,
-			)
-		);
+		$row = [
+			'logged_at'       => self::now(),
+			'source'          => substr( (string) ( $context['source'] ?? '' ), 0, 255 ),
+			'customer_id'     => (string) ( $context['customer_id'] ?? '' ),
+			'subscription_id' => (string) ( $context['subscription_id'] ?? '' ),
+			'user_id'         => (int) ( $context['user_id'] ?? 0 ),
+			'outcome'         => $outcome,
+			'detail'          => isset( $context['detail'] ) ? substr( (string) $context['detail'], 0, 2000 ) : null,
+		];
+		$wpdb->insert( self::get_table_name( 'log' ), $row ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		self::logger( $row );
 	}
 
 	/**
-	 * Recent log rows with a given outcome.
+	 * Send a line to Newspack\Logger, which writes only when NEWSPACK_LOG_LEVEL is defined.
+	 *
+	 * @param mixed $payload What to log.
+	 */
+	public static function logger( $payload ): void {
+		if ( class_exists( '\Newspack\Logger' ) ) {
+			\Newspack\Logger::log( $payload, self::LOGGER_HEADER );
+		}
+	}
+
+	/**
+	 * Newest log rows with one outcome.
 	 *
 	 * @param string $outcome Outcome code.
-	 * @param int    $limit   Max rows.
+	 * @param int    $limit   Most rows to return.
+	 *
 	 * @return array
 	 */
-	public static function log_rows( $outcome, $limit = 50 ) {
+	public static function get_log_rows( string $outcome, int $limit = 50 ): array {
 		global $wpdb;
-		$table = self::table( 'log' );
-		return $wpdb->get_results( $wpdb->prepare( "SELECT * FROM $table WHERE outcome = %s ORDER BY id DESC LIMIT %d", $outcome, $limit ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$table = self::get_table_name( 'log' );
+		return $wpdb->get_results( $wpdb->prepare( "SELECT * FROM {$table} WHERE outcome = %s ORDER BY id DESC LIMIT %d", $outcome, $limit ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 
 	/**
-	 * Delete log and finished event rows older than the retention setting.
-	 *
-	 * @return void
+	 * Delete log rows and finished events older than the retention setting. 0 keeps everything.
 	 */
-	public static function prune() {
+	public static function prune(): void {
 		$days = (int) Settings::get( 'log_retention_days' );
 		if ( $days < 1 ) {
 			return;
 		}
 		global $wpdb;
 		$cutoff = self::now( -$days * DAY_IN_SECONDS );
-		$log    = self::table( 'log' );
-		$events = self::table( 'events' );
-		$wpdb->query( $wpdb->prepare( "DELETE FROM $log WHERE logged_at < %s", $cutoff ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		$wpdb->query( $wpdb->prepare( "DELETE FROM $events WHERE state = %s AND updated_at < %s", self::SUCCEEDED, $cutoff ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$log    = self::get_table_name( 'log' );
+		$events = self::get_table_name( 'events' );
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$log} WHERE logged_at < %s", $cutoff ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$events} WHERE state = %s AND updated_at < %s", self::STATE_SUCCEEDED, $cutoff ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 }

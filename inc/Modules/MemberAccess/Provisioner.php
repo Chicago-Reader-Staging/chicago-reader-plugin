@@ -1,6 +1,6 @@
 <?php
 /**
- * Brings the site in line with one Stripe Subscription's current state.
+ * Member Access provisioner.
  *
  * @package ChicagoReader
  */
@@ -10,92 +10,82 @@ namespace ChicagoReader\Modules\MemberAccess;
 defined( 'ABSPATH' ) || exit;
 
 /**
- * Used by the webhook worker and by reconciliation, so both give the same result.
+ * Brings the site in line with one Stripe Subscription's current state.
+ *
+ * The webhook worker and the daily reconciliation both call sync(), so a missed event and a
+ * delivered one end in the same place. Only Subscriptions in the configured mode that carry an
+ * approved Price are acted on; anything else on the print Stripe account is ignored.
+ *
+ * Changes for one Stripe Customer run under that Customer's lock, so a webhook and the
+ * reconciliation cannot both create a subscription for the same member.
  */
-class Provisioner {
-
+final class Provisioner {
 	/**
 	 * Sync one Stripe Subscription.
 	 *
 	 * @param string     $subscription_id Stripe Subscription ID.
-	 * @param array|null $session         Checkout Session for checkout.session.completed.
-	 * @param string     $source          Event ID or "reconcile", for the log.
-	 * @return string Outcome code.
-	 * @throws \RuntimeException On failures to retry. Conflict_Exception, from Accounts, on conflicts.
+	 * @param array|null $session         Checkout Session, for checkout.session.completed.
+	 * @param string     $source          Event ID or `reconcile`, for the log.
+	 *
+	 * @return string Outcome: ignored, no_change, created or updated.
+	 *
+	 * @throws \RuntimeException On a failure to retry. Accounts throws Conflict_Exception on a conflict.
 	 */
-	public static function sync( $subscription_id, $session = null, $source = '' ) {
-		$account = (string) Settings::get( 'stripe_account' );
-		$sub     = Stripe_Api::subscription( $subscription_id );
+	public static function sync( string $subscription_id, ?array $session = null, string $source = '' ): string {
+		$account      = (string) Settings::get( 'stripe_account' );
+		$subscription = Stripe_Api::get_subscription( $subscription_id );
+		$context      = [
+			'source'          => $source,
+			'subscription_id' => $subscription_id,
+		];
 
-		// Only this account, this mode, approved Prices.
-		$live = 'live' === Settings::get( 'mode' );
-		if ( (bool) ( $sub['livemode'] ?? false ) !== $live ) {
-			Store::log(
-				'ignored',
-				array(
-					'source' => $source,
-					'subscription_id' => $subscription_id,
-					'detail' => 'Wrong mode.',
-				) 
-			);
+		if ( (bool) ( $subscription['livemode'] ?? false ) !== ( 'live' === Settings::get( 'mode' ) ) ) {
+			Store::log( 'ignored', $context + [ 'detail' => 'Wrong mode.' ] );
 			return 'ignored';
 		}
-		if ( ! Status_Map::has_approved_price( $sub, (array) Settings::get( 'approved_prices' ) ) ) {
-			Store::log(
-				'ignored',
-				array(
-					'source' => $source,
-					'subscription_id' => $subscription_id,
-					'detail' => 'No approved Price.',
-				) 
-			);
+		if ( ! Status_Map::has_approved_price( $subscription, (array) Settings::get( 'approved_prices' ) ) ) {
+			Store::log( 'ignored', $context + [ 'detail' => 'No approved Price.' ] );
 			return 'ignored';
 		}
 
-		$target      = Status_Map::site_status( $sub );
-		$customer_id = is_array( $sub['customer'] ) ? $sub['customer']['id'] : (string) $sub['customer'];
-		$existing    = Member_Subscription::find( $subscription_id );
+		$target                 = Status_Map::site_status( $subscription );
+		$customer_id            = is_array( $subscription['customer'] ) ? $subscription['customer']['id'] : (string) $subscription['customer'];
+		$context['customer_id'] = $customer_id;
+		$existing               = Member_Subscription::find( $subscription_id );
 
-		// Nothing to create, and nothing exists.
 		if ( ! $existing && Status_Map::ACTIVE !== $target ) {
-			Store::log(
-				'no_change',
-				array(
-					'source' => $source,
-					'customer_id' => $customer_id,
-					'subscription_id' => $subscription_id,
-					'detail' => 'Stripe status ' . $sub['status'],
-				) 
-			);
+			Store::log( 'no_change', $context + [ 'detail' => 'Stripe status ' . $subscription['status'] ] );
 			return 'no_change';
 		}
 
-		$lock = 'customer:' . $customer_id;
-		if ( ! Store::lock( $lock ) ) {
-			throw new \RuntimeException( 'Another job holds the lock for this Customer.' );
+		$lock_key = 'customer:' . $customer_id;
+		if ( ! Store::lock( $lock_key ) ) {
+			throw new \RuntimeException( 'Another job holds the lock for this Stripe Customer.' );
 		}
+
 		try {
-			$customer = Stripe_Api::customer( $customer_id );
+			$customer = Stripe_Api::get_customer( $customer_id );
 			if ( ! empty( $customer['deleted'] ) ) {
-				$customer = array(
+				$customer = [
 					'id'    => $customer_id,
 					'email' => '',
-				);
-			}
-			$details = array();
-			if ( $session ) {
-				$details = array(
-					'email' => $session['customer_details']['email'] ?? '',
-					'name'  => $session['customer_details']['name'] ?? '',
-				);
+				];
 			}
 
 			if ( $existing ) {
 				$user_id = (int) $existing->get_customer_id();
 				Store::map_customer( $account, $customer_id, $user_id );
 			} else {
+				$details = [];
+				if ( $session ) {
+					$details = [
+						'email' => $session['customer_details']['email'] ?? '',
+						'name'  => $session['customer_details']['name'] ?? '',
+					];
+				}
 				$user_id = Accounts::find_or_create( $account, $customer, $details );
 			}
+			$context['user_id'] = $user_id;
 
 			if ( $session ) {
 				$shipping = $session['collected_information']['shipping_details'] ?? ( $session['shipping_details'] ?? null );
@@ -104,40 +94,19 @@ class Provisioner {
 				}
 			}
 
-			$outcome = 'no_change';
-			if ( $existing && in_array( $existing->get_status(), array( 'cancelled', 'expired' ), true ) && Status_Map::ACTIVE === $target ) {
-				// Cancelled by hand while Stripe still bills: WCS can't reactivate, so retire
-				// the old link and create a new subscription. Stripe decides access.
-				$existing->delete_meta_data( Member_Subscription::META );
-				$existing->update_meta_data( Member_Subscription::META . '_retired', $subscription_id );
-				$existing->save();
+			if ( $existing && Status_Map::ACTIVE === $target && in_array( $existing->get_status(), [ 'cancelled', 'expired' ], true ) ) {
+				Member_Subscription::retire( $existing );
 				$existing = null;
 			}
+
+			$outcome = 'no_change';
 			if ( ! $existing ) {
-				$new     = Member_Subscription::create( $user_id, $subscription_id, (int) ( $sub['start_date'] ?? time() ) );
+				$created = Member_Subscription::create( $user_id, $subscription_id, (int) ( $subscription['start_date'] ?? time() ) );
 				$outcome = 'created';
-				Store::log(
-					'created',
-					array(
-						'source' => $source,
-						'customer_id' => $customer_id,
-						'subscription_id' => $subscription_id,
-						'user_id' => $user_id,
-						'detail' => 'Site subscription ' . $new->get_id(),
-					) 
-				);
-			} elseif ( Member_Subscription::apply( $existing, $target ) ) {
+				Store::log( 'created', $context + [ 'detail' => 'Site subscription ' . $created->get_id() ] );
+			} elseif ( Member_Subscription::apply_status( $existing, $target ) ) {
 				$outcome = 'updated';
-				Store::log(
-					'updated',
-					array(
-						'source' => $source,
-						'customer_id' => $customer_id,
-						'subscription_id' => $subscription_id,
-						'user_id' => $user_id,
-						'detail' => 'Now ' . $existing->get_status(),
-					) 
-				);
+				Store::log( 'updated', $context + [ 'detail' => 'Now ' . $existing->get_status() ] );
 			}
 
 			if ( ! empty( $customer['email'] ) ) {
@@ -145,20 +114,20 @@ class Provisioner {
 			}
 			return $outcome;
 		} finally {
-			Store::unlock( $lock );
+			Store::unlock( $lock_key );
 		}
 	}
 
 	/**
-	 * Handle customer.updated: copy the shipping address and check the email for every
-	 * mapped user. Never changes the login email.
+	 * Handle customer.updated: copy the shipping address and check the email.
 	 *
-	 * @param array  $customer Customer from the event, re-read from Stripe by the caller.
+	 * @param array  $customer Stripe Customer, as read from Stripe.
 	 * @param string $source   Event ID.
-	 * @return string
+	 *
+	 * @return string Outcome: no_change or updated.
 	 */
-	public static function customer_updated( array $customer, $source ) {
-		$user_id = Store::user_for_customer( (string) Settings::get( 'stripe_account' ), $customer['id'] );
+	public static function sync_customer( array $customer, string $source ): string {
+		$user_id = Store::get_user_for_customer( (string) Settings::get( 'stripe_account' ), $customer['id'] );
 		if ( ! $user_id ) {
 			return 'no_change';
 		}
@@ -168,11 +137,11 @@ class Provisioner {
 		Accounts::check_email( $user_id, $customer );
 		Store::log(
 			'customer_updated',
-			array(
-				'source' => $source,
+			[
+				'source'      => $source,
 				'customer_id' => $customer['id'],
-				'user_id' => $user_id,
-			) 
+				'user_id'     => $user_id,
+			]
 		);
 		return 'updated';
 	}

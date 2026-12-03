@@ -1,6 +1,6 @@
 <?php
 /**
- * Background processing of recorded webhook events through Action Scheduler.
+ * Member Access worker.
  *
  * @package ChicagoReader
  */
@@ -10,78 +10,95 @@ namespace ChicagoReader\Modules\MemberAccess;
 defined( 'ABSPATH' ) || exit;
 
 /**
- * Event worker with leases, growing retry delays and a failed-events list.
+ * Processes recorded Stripe events in the background, through Action Scheduler.
+ *
+ * Each event is claimed with a lease, handled, and marked done. A failure is retried after a
+ * growing delay (1, 2, 4 ... minutes, at most 6 hours) until the attempts setting is reached;
+ * then the event goes on the failed-events list on Settings > Member Access and the alert
+ * address gets an email. A conflict is never retried: it is logged and emailed at once.
  */
-class Worker {
+final class Worker {
+	/**
+	 * Action Scheduler hook that processes one event.
+	 */
+	const PROCESS_EVENT_HOOK = 'chicago_reader_member_access_process_event';
 
-	const HOOK  = 'cr_member_access_process_event';
-	const GROUP = 'cr-member-access';
+	/**
+	 * Action Scheduler group for every action of this module.
+	 */
+	const ACTION_GROUP = 'chicago-reader-member-access';
+
+	/**
+	 * Initialize hooks.
+	 */
+	public static function init() {
+		add_action( self::PROCESS_EVENT_HOOK, [ __CLASS__, 'process' ] );
+	}
 
 	/**
 	 * Queue an event.
 	 *
 	 * @param string $event_id Event ID.
-	 * @param int    $delay    Seconds.
-	 * @return void
+	 * @param int    $delay    Seconds to wait.
 	 */
-	public static function enqueue( $event_id, $delay = 0 ) {
+	public static function enqueue( string $event_id, int $delay = 0 ): void {
 		if ( $delay > 0 ) {
-			as_schedule_single_action( time() + $delay, self::HOOK, array( $event_id ), self::GROUP );
-		} else {
-			as_enqueue_async_action( self::HOOK, array( $event_id ), self::GROUP );
+			as_schedule_single_action( time() + $delay, self::PROCESS_EVENT_HOOK, [ $event_id ], self::ACTION_GROUP );
+			return;
 		}
+		as_enqueue_async_action( self::PROCESS_EVENT_HOOK, [ $event_id ], self::ACTION_GROUP );
 	}
 
 	/**
 	 * Process one event.
 	 *
 	 * @param string $event_id Event ID.
-	 * @return void
 	 */
 	public static function process( $event_id ) {
-		$row = Store::claim_event( $event_id );
+		$event_id = (string) $event_id;
+		$row      = Store::claim_event( $event_id );
 		if ( ! $row ) {
-			return; // Done already, or another worker holds a live lease.
+			// Done already, or another worker holds a live lease.
+			return;
 		}
+
 		try {
 			$outcome = self::run( $row );
-			Store::finish_event( $event_id, Store::SUCCEEDED );
+			Store::finish_event( $event_id, Store::STATE_SUCCEEDED );
 			Store::log(
 				'event_done',
-				array(
+				[
 					'source' => $event_id,
 					'detail' => $row['event_type'] . ': ' . $outcome,
-				) 
+				]
 			);
 		} catch ( Conflict_Exception $e ) {
-			// A conflict will not fix itself by retrying: record it for Ja.
-			Store::finish_event( $event_id, Store::SUCCEEDED, $e->getMessage() );
+			Store::finish_event( $event_id, Store::STATE_SUCCEEDED, $e->getMessage() );
 			Store::log(
 				'conflict',
-				array(
+				[
 					'source' => $event_id,
 					'detail' => $e->getMessage(),
-				) 
+				]
 			);
-			self::alert( 'Member access conflict', $e->getMessage() . "\nEvent: " . $event_id );
+			self::send_alert( 'Member access conflict', $e->getMessage() . "\nEvent: " . $event_id );
 		} catch ( \Throwable $e ) {
 			$attempts = (int) $row['attempts'];
-			$max      = max( 1, (int) Settings::get( 'max_attempts' ) );
-			$message  = self::safe_message( $e );
-			if ( $attempts >= $max ) {
-				Store::finish_event( $event_id, Store::DEAD, $message );
+			$message  = self::get_safe_message( $e );
+			if ( $attempts >= max( 1, (int) Settings::get( 'max_attempts' ) ) ) {
+				Store::finish_event( $event_id, Store::STATE_DEAD, $message );
 				Store::log(
 					'event_dead',
-					array(
+					[
 						'source' => $event_id,
 						'detail' => $message,
-					) 
+					]
 				);
-				self::alert( 'Member access event failed', "Event $event_id failed $attempts times.\n$message" );
-			} else {
-				Store::finish_event( $event_id, Store::FAILED, $message );
-				self::enqueue( $event_id, self::backoff( $attempts ) );
+				self::send_alert( 'Member access event failed', sprintf( "Event %s failed %d times.\n%s", $event_id, $attempts, $message ) );
+				return;
 			}
+			Store::finish_event( $event_id, Store::STATE_FAILED, $message );
+			self::enqueue( $event_id, self::get_retry_delay( $attempts ) );
 		}
 	}
 
@@ -89,59 +106,57 @@ class Worker {
 	 * Do the work for one event row.
 	 *
 	 * @param array $row Event row.
+	 *
 	 * @return string Outcome.
 	 */
-	private static function run( array $row ) {
-		$type      = $row['event_type'];
-		$object_id = $row['object_id'];
-
-		if ( 'customer.updated' === $type ) {
-			return Provisioner::customer_updated( Stripe_Api::customer( $object_id ), $row['event_id'] );
+	private static function run( array $row ): string {
+		if ( 'customer.updated' === $row['event_type'] ) {
+			return Provisioner::sync_customer( Stripe_Api::get_customer( $row['object_id'] ), $row['event_id'] );
 		}
-		if ( 'checkout.session.completed' === $type ) {
-			$session = Stripe_Api::checkout_session( $object_id );
+		if ( 'checkout.session.completed' === $row['event_type'] ) {
+			$session = Stripe_Api::get_checkout_session( $row['object_id'] );
 			if ( empty( $session['subscription'] ) ) {
 				return 'no_subscription';
 			}
-			$sub_id = is_array( $session['subscription'] ) ? $session['subscription']['id'] : $session['subscription'];
-			return Provisioner::sync( $sub_id, $session, $row['event_id'] );
+			$subscription_id = is_array( $session['subscription'] ) ? $session['subscription']['id'] : $session['subscription'];
+			return Provisioner::sync( $subscription_id, $session, $row['event_id'] );
 		}
-		// Subscription events, and invoice events (whose object_id is the Subscription ID,
-		// set by Webhook::handle): read the Subscription's current state and sync.
-		return Provisioner::sync( $object_id, null, $row['event_id'] );
+		// Subscription events, and invoice events, whose object ID Webhook set to the Subscription.
+		return Provisioner::sync( $row['object_id'], null, $row['event_id'] );
 	}
 
 	/**
-	 * Growing retry delay: 1, 2, 4, 8... minutes, capped at 6 hours.
+	 * Retry delay: 1, 2, 4, 8 ... minutes, at most 6 hours.
 	 *
 	 * @param int $attempts Attempts so far.
+	 *
 	 * @return int Seconds.
 	 */
-	public static function backoff( $attempts ) {
+	public static function get_retry_delay( int $attempts ): int {
 		return (int) min( 6 * HOUR_IN_SECONDS, 60 * pow( 2, max( 0, $attempts - 1 ) ) );
 	}
 
 	/**
-	 * Error text with anything that looks like a Stripe key or secret removed.
+	 * Error text with anything shaped like a Stripe key or signing secret removed.
 	 *
 	 * @param \Throwable $e Error.
+	 *
 	 * @return string
 	 */
-	public static function safe_message( $e ) {
+	public static function get_safe_message( \Throwable $e ): string {
 		return substr( preg_replace( '/\b(sk|rk|rkcs|whsec|pk)_[A-Za-z0-9_]+/', '[redacted]', get_class( $e ) . ': ' . $e->getMessage() ), 0, 1000 );
 	}
 
 	/**
-	 * Email Ja.
+	 * Email the alert address, when one is set.
 	 *
 	 * @param string $subject Subject.
 	 * @param string $body    Body.
-	 * @return void
 	 */
-	public static function alert( $subject, $body ) {
+	public static function send_alert( string $subject, string $body ): void {
 		$to = (string) Settings::get( 'alert_email' );
 		if ( $to ) {
-			wp_mail( $to, '[' . wp_parse_url( home_url(), PHP_URL_HOST ) . '] ' . $subject, $body );
+			wp_mail( $to, '[' . wp_parse_url( home_url(), PHP_URL_HOST ) . '] ' . $subject, $body ); // phpcs:ignore WordPressVIPMinimum.Functions.RestrictedFunctions.wp_mail_wp_mail -- One email per failure, to one address.
 		}
 	}
 }

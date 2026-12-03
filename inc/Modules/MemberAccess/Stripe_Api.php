@@ -1,6 +1,6 @@
 <?php
 /**
- * Read-only Stripe calls for the print-subscription account.
+ * Member Access Stripe client.
  *
  * @package ChicagoReader
  */
@@ -10,46 +10,57 @@ namespace ChicagoReader\Modules\MemberAccess;
 defined( 'ABSPATH' ) || exit;
 
 /**
- * Thin wrapper over stripe-php with the site's restricted read key.
+ * Read-only calls to the print Stripe account, with the site's restricted read key.
+ *
+ * The worker re-reads every object from Stripe instead of trusting an event's copy: events
+ * arrive out of order and can be resent days later, so only the object's current state is
+ * acted on. This client never writes to Stripe.
  */
-class Stripe_Api {
-
-	/** Webhook API version the endpoint is pinned to. */
-	const API_VERSION = '2026-08-26.dahlia'; // stripe-php 21.3.1 ApiVersion::CURRENT; the webhook endpoint uses the same version.
+final class Stripe_Api {
+	/**
+	 * Stripe API version, matching stripe-php 21.3.1's ApiVersion::CURRENT. The webhook endpoint
+	 * is created on the same version, so event payloads and API reads have one shape.
+	 */
+	const API_VERSION = '2026-08-26.dahlia';
 
 	/**
-	 * Client instance.
+	 * Client for the saved key.
 	 *
 	 * @return \Stripe\StripeClient
+	 *
 	 * @throws \RuntimeException When no key is saved.
 	 */
-	private static function client() {
+	private static function get_client(): \Stripe\StripeClient {
 		$key = (string) Settings::get( 'stripe_key' );
 		if ( '' === $key ) {
 			throw new \RuntimeException( 'No Stripe key saved.' );
 		}
 		return new \Stripe\StripeClient(
-			array(
-				'api_key'        => $key,
-				'stripe_version' => self::API_VERSION,
+			[
+				'api_key'             => $key,
+				'stripe_version'      => self::API_VERSION,
 				'max_network_retries' => 2,
-			)
+			]
 		);
 	}
 
 	/**
-	 * Verify a webhook payload against the current and next secrets.
+	 * Verify a webhook payload against each accepted signing secret.
 	 *
-	 * @param string $payload   Raw body.
+	 * Stripe's signature covers the raw body and a timestamp, and constructEvent() rejects a
+	 * timestamp more than five minutes old, which limits replays.
+	 *
+	 * @param string $payload   Raw request body.
 	 * @param string $signature Stripe-Signature header.
-	 * @return array Event as an array.
+	 *
+	 * @return array The event.
+	 *
 	 * @throws \UnexpectedValueException When no secret verifies it.
 	 */
-	public static function verify_event( $payload, $signature ) {
-		foreach ( Settings::webhook_secrets() as $secret ) {
+	public static function verify_event( string $payload, string $signature ): array {
+		foreach ( Settings::get_webhook_secrets() as $secret ) {
 			try {
-				$event = \Stripe\Webhook::constructEvent( $payload, $signature, $secret );
-				return $event->toArray();
+				return \Stripe\Webhook::constructEvent( $payload, $signature, $secret )->toArray();
 			} catch ( \Stripe\Exception\SignatureVerificationException $e ) {
 				continue;
 			}
@@ -58,74 +69,57 @@ class Stripe_Api {
 	}
 
 	/**
-	 * Retrieve a Subscription with its items.
+	 * Retrieve a Subscription.
 	 *
-	 * @param string $id Subscription ID.
+	 * @param string $subscription_id Subscription ID.
+	 *
 	 * @return array
 	 */
-	public static function subscription( $id ) {
-		return self::client()->subscriptions->retrieve( $id )->toArray();
+	public static function get_subscription( string $subscription_id ): array {
+		return self::get_client()->subscriptions->retrieve( $subscription_id )->toArray();
 	}
 
 	/**
-	 * Retrieve a Customer. Deleted Customers come back with deleted=true.
+	 * Retrieve a Customer. A deleted Customer comes back with `deleted` set.
 	 *
-	 * @param string $id Customer ID.
+	 * @param string $customer_id Customer ID.
+	 *
 	 * @return array
 	 */
-	public static function customer( $id ) {
-		return self::client()->customers->retrieve( $id )->toArray();
+	public static function get_customer( string $customer_id ): array {
+		return self::get_client()->customers->retrieve( $customer_id )->toArray();
 	}
 
 	/**
 	 * Retrieve a Checkout Session.
 	 *
-	 * @param string $id Session ID.
+	 * @param string $session_id Checkout Session ID.
+	 *
 	 * @return array
 	 */
-	public static function checkout_session( $id ) {
-		return self::client()->checkout->sessions->retrieve( $id )->toArray();
+	public static function get_checkout_session( string $session_id ): array {
+		return self::get_client()->checkout->sessions->retrieve( $session_id )->toArray();
 	}
 
 	/**
-	 * Every Subscription for a Price, any status, following pagination.
+	 * Every Subscription for a Price, in any status, across all pages.
 	 *
 	 * @param string $price_id Price ID.
+	 *
 	 * @return array[]
 	 */
-	public static function subscriptions_for_price( $price_id ) {
-		$out  = array();
-		$list = self::client()->subscriptions->all(
-			array(
+	public static function get_subscriptions_for_price( string $price_id ): array {
+		$subscriptions = [];
+		$list          = self::get_client()->subscriptions->all(
+			[
 				'price'  => $price_id,
 				'status' => 'all',
 				'limit'  => 100,
-			)
+			]
 		);
-		foreach ( $list->autoPagingIterator() as $sub ) {
-			$out[] = $sub->toArray();
+		foreach ( $list->autoPagingIterator() as $subscription ) {
+			$subscriptions[] = $subscription->toArray();
 		}
-		return $out;
-	}
-
-	/**
-	 * Every Subscription for a Customer, any status.
-	 *
-	 * @param string $customer_id Customer ID.
-	 * @return array[]
-	 */
-	public static function subscriptions_for_customer( $customer_id ) {
-		$out  = array();
-		$list = self::client()->subscriptions->all(
-			array(
-				'customer' => $customer_id,
-				'status'   => 'all',
-				'limit'    => 100,
-			)
-		);
-		foreach ( $list->autoPagingIterator() as $sub ) {
-			$out[] = $sub->toArray();
-		}
-		return $out;
+		return $subscriptions;
 	}
 }

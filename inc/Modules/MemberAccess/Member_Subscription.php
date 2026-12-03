@@ -1,6 +1,6 @@
 <?php
 /**
- * Creates and updates the $0 Complimentary member subscription.
+ * Member Access site subscription.
  *
  * @package ChicagoReader
  */
@@ -10,32 +10,51 @@ namespace ChicagoReader\Modules\MemberAccess;
 defined( 'ABSPATH' ) || exit;
 
 /**
- * Follows Newspack's own migration tool (cli/class-teams-migration.php) and changes
- * status only through WooCommerce Subscriptions methods, so Newspack's data events
- * rebuild reader data on their own.
+ * Creates and updates the $0 Complimentary WooCommerce subscription that gives member access.
+ *
+ * Creation follows Newspack's own migration tool (cli/class-teams-migration.php): a pending
+ * subscription with the product's billing period, one $0 line item, totals, a next payment
+ * date stepped forward from the start, then `active`. The next payment date is kept because
+ * Newspack's fix_missing_next_payment_dates command treats a missing one as broken, and
+ * Zero_Total_Renewals keeps the $0 renewal quiet.
+ *
+ * Status changes go only through update_status(), so WooCommerce Subscriptions fires
+ * woocommerce_subscription_status_updated and Newspack's data events rebuild the reader's
+ * data (active subscriptions, access) on their own.
+ *
+ * Each site subscription stores its Stripe Subscription ID, so one Stripe Subscription never
+ * makes two site subscriptions, and a subscription added by hand (no ID) is never touched.
  */
-class Member_Subscription {
+final class Member_Subscription {
+	/**
+	 * Subscription meta holding the Stripe Subscription ID.
+	 */
+	const STRIPE_SUBSCRIPTION_META = '_chicago_reader_stripe_subscription_id';
 
-	const META = '_cr_stripe_subscription_id';
+	/**
+	 * Subscription meta holding a Stripe Subscription ID that no longer controls the subscription.
+	 */
+	const RETIRED_STRIPE_SUBSCRIPTION_META = '_chicago_reader_retired_stripe_subscription_id';
 
 	/**
 	 * Site subscription for a Stripe Subscription.
 	 *
 	 * @param string $stripe_subscription_id Stripe Subscription ID.
+	 *
 	 * @return \WC_Subscription|null
 	 */
-	public static function find( $stripe_subscription_id ) {
+	public static function find( string $stripe_subscription_id ) {
 		$found = wcs_get_subscriptions(
-			array(
+			[
 				'subscriptions_per_page' => 1,
 				'subscription_status'    => 'any',
-				'meta_query'             => array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query
-					array(
-						'key'   => self::META,
+				'meta_query'             => [ // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query
+					[
+						'key'   => self::STRIPE_SUBSCRIPTION_META,
 						'value' => $stripe_subscription_id,
-					),
-				),
-			)
+					],
+				],
+			]
 		);
 		return $found ? reset( $found ) : null;
 	}
@@ -45,18 +64,18 @@ class Member_Subscription {
 	 *
 	 * @return \WC_Subscription[]
 	 */
-	public static function all_linked() {
+	public static function get_all_linked(): array {
 		return wcs_get_subscriptions(
-			array(
+			[
 				'subscriptions_per_page' => -1,
 				'subscription_status'    => 'any',
-				'meta_query'             => array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query
-					array(
-						'key'     => self::META,
+				'meta_query'             => [ // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query
+					[
+						'key'     => self::STRIPE_SUBSCRIPTION_META,
 						'compare' => 'EXISTS',
-					),
-				),
-			)
+					],
+				],
+			]
 		);
 	}
 
@@ -65,21 +84,23 @@ class Member_Subscription {
 	 *
 	 * @param int    $user_id                User ID.
 	 * @param string $stripe_subscription_id Stripe Subscription ID.
-	 * @param int    $start                  Stripe start date, Unix time.
+	 * @param int    $start                  Stripe start date, as a Unix timestamp.
+	 *
 	 * @return \WC_Subscription
-	 * @throws \RuntimeException On any failure; nothing half-made is left active.
+	 *
+	 * @throws \RuntimeException On any failure. Nothing half-made is left behind.
 	 */
-	public static function create( $user_id, $stripe_subscription_id, $start ) {
+	public static function create( int $user_id, string $stripe_subscription_id, int $start ) {
 		$product = wc_get_product( (int) Settings::get( 'member_product_id' ) );
 		if ( ! $product || 'publish' !== $product->get_status() ) {
-			throw new \RuntimeException( 'Member product missing or not published.' );
+			throw new \RuntimeException( 'The member product is missing or not published.' );
 		}
 		$period   = $product->get_meta( '_subscription_period' ) ? $product->get_meta( '_subscription_period' ) : 'month';
 		$interval = (int) $product->get_meta( '_subscription_period_interval' ) ? (int) $product->get_meta( '_subscription_period_interval' ) : 1;
-		$start    = min( (int) $start, time() - 1 );
+		$start    = min( $start, time() - 1 );
 
-		$sub = wcs_create_subscription(
-			array(
+		$subscription = wcs_create_subscription(
+			[
 				'customer_id'      => $user_id,
 				'status'           => 'pending',
 				'billing_period'   => $period,
@@ -87,10 +108,10 @@ class Member_Subscription {
 				'currency'         => get_woocommerce_currency(),
 				'start_date'       => gmdate( 'Y-m-d H:i:s', $start ),
 				'created_via'      => 'admin',
-			)
+			]
 		);
-		if ( is_wp_error( $sub ) ) {
-			throw new \RuntimeException( 'wcs_create_subscription failed: ' . $sub->get_error_message() );
+		if ( is_wp_error( $subscription ) ) {
+			throw new \RuntimeException( 'wcs_create_subscription() failed: ' . $subscription->get_error_message() );
 		}
 
 		try {
@@ -99,66 +120,77 @@ class Member_Subscription {
 			$item->set_quantity( 1 );
 			$item->set_subtotal( 0 );
 			$item->set_total( 0 );
-			$sub->add_item( $item );
-			$sub->calculate_totals();
+			$subscription->add_item( $item );
+			$subscription->calculate_totals();
 
-			$sub->update_dates(
-				array(
-					'next_payment' => gmdate( 'Y-m-d H:i:s', self::next_future_payment( $start, $interval, $period ) ),
-				)
-			);
-			$sub->update_meta_data( self::META, $stripe_subscription_id );
-			$sub->save();
-			$sub->update_status( 'active' );
+			$subscription->update_dates( [ 'next_payment' => gmdate( 'Y-m-d H:i:s', self::get_next_payment_after_now( $start, $interval, $period ) ) ] );
+			$subscription->update_meta_data( self::STRIPE_SUBSCRIPTION_META, $stripe_subscription_id );
+			$subscription->save();
+			$subscription->update_status( 'active' );
 		} catch ( \Throwable $e ) {
-			// Leave nothing that could grant access: a pending subscription grants none,
-			// and deleting it lets the retry start clean.
-			$sub->delete( true );
-			throw new \RuntimeException( 'Member subscription creation failed: ' . $e->getMessage() );
+			// A pending subscription grants no access, and deleting it lets the retry start clean.
+			$subscription->delete( true );
+			throw new \RuntimeException( 'Creating the member subscription failed: ' . $e->getMessage() );
 		}
-		return $sub;
+		return $subscription;
 	}
 
 	/**
-	 * First payment date after now, stepping from the start by the billing interval,
-	 * as the Newspack migration tool does.
+	 * First payment date after now, stepping from the start by the billing interval.
 	 *
-	 * @param int    $start    Unix start.
-	 * @param int    $interval Interval.
+	 * @param int    $start    Start, as a Unix timestamp.
+	 * @param int    $interval Billing interval.
 	 * @param string $period   day, week, month or year.
-	 * @return int Unix time.
+	 *
+	 * @return int Unix timestamp.
 	 */
-	public static function next_future_payment( $start, $interval, $period ) {
-		$next = (int) $start;
-		$now  = time();
-		$guard = 0;
-		while ( $next <= $now && $guard++ < 1000 ) {
+	public static function get_next_payment_after_now( int $start, int $interval, string $period ): int {
+		$next  = $start;
+		$now   = time();
+		$steps = 0;
+		while ( $next <= $now && $steps++ < 1000 ) {
 			$next = (int) wcs_add_time( $interval, $period, $next );
 		}
 		return $next;
 	}
 
 	/**
-	 * Move a site subscription to the target status using WCS methods.
+	 * Move a site subscription to a Status_Map status.
 	 *
-	 * @param \WC_Subscription $sub    Site subscription.
-	 * @param string           $target Status_Map constant.
-	 * @return bool Whether anything changed.
+	 * @param \WC_Subscription $subscription Site subscription.
+	 * @param string           $target       Status_Map constant.
+	 *
+	 * @return bool Whether the status changed.
 	 */
-	public static function apply( $sub, $target ) {
-		$status = $sub->get_status();
-		if ( Status_Map::ACTIVE === $target && in_array( $status, array( 'on-hold', 'pending' ), true ) ) {
-			$sub->update_status( 'active' );
+	public static function apply_status( $subscription, string $target ): bool {
+		$status = $subscription->get_status();
+		if ( Status_Map::ACTIVE === $target && in_array( $status, [ 'on-hold', 'pending' ], true ) ) {
+			$subscription->update_status( 'active' );
 			return true;
 		}
-		if ( Status_Map::ON_HOLD === $target && in_array( $status, array( 'active', 'pending-cancel' ), true ) ) {
-			$sub->update_status( 'on-hold' );
+		if ( Status_Map::ON_HOLD === $target && in_array( $status, [ 'active', 'pending-cancel' ], true ) ) {
+			$subscription->update_status( 'on-hold' );
 			return true;
 		}
-		if ( Status_Map::CANCELLED === $target && ! in_array( $status, array( 'cancelled', 'expired' ), true ) ) {
-			$sub->update_status( 'cancelled' );
+		if ( Status_Map::CANCELLED === $target && ! in_array( $status, [ 'cancelled', 'expired' ], true ) ) {
+			$subscription->update_status( 'cancelled' );
 			return true;
 		}
 		return false;
+	}
+
+	/**
+	 * Unlink a site subscription that was cancelled by hand while Stripe still bills.
+	 *
+	 * WooCommerce Subscriptions cannot reactivate a cancelled subscription, so the old one keeps
+	 * the Stripe ID under the retired key and the caller creates a new one.
+	 *
+	 * @param \WC_Subscription $subscription Site subscription.
+	 */
+	public static function retire( $subscription ): void {
+		$stripe_subscription_id = (string) $subscription->get_meta( self::STRIPE_SUBSCRIPTION_META );
+		$subscription->delete_meta_data( self::STRIPE_SUBSCRIPTION_META );
+		$subscription->update_meta_data( self::RETIRED_STRIPE_SUBSCRIPTION_META, $stripe_subscription_id );
+		$subscription->save();
 	}
 }
