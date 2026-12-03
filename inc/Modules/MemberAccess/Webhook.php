@@ -132,7 +132,13 @@ final class Webhook {
 			}
 		}
 
-		if ( 'skip' !== Store::receive_event( $event['id'], $event['type'], $object_id ) ) {
+		try {
+			$action = Store::receive_event( $event['id'], $event['type'], $object_id );
+		} catch ( \RuntimeException $e ) {
+			// Not a 2xx, so Stripe sends the event again.
+			return new \WP_REST_Response( [ 'error' => 'not_recorded' ], 500 );
+		}
+		if ( 'skip' !== $action ) {
 			Worker::enqueue( $event['id'] );
 		}
 		return new \WP_REST_Response( [ 'received' => true ] );

@@ -16,7 +16,15 @@ defined( 'ABSPATH' ) || exit;
  * deploy. Once a day this lists every Subscription for each approved Price and runs it through
  * the same Provisioner::sync() the webhook uses, then checks each linked site subscription
  * whose Stripe Subscription the lists did not return, cancelling it when Stripe no longer has
- * it. Site subscriptions added by hand carry no Stripe ID and are never touched.
+ * it. Site subscriptions added by hand carry no Stripe ID and are never touched. Events whose
+ * job stopped mid-way are queued again.
+ *
+ * Before changing anything, every approved Price is read from Stripe and checked against the
+ * configured mode. A key from another Stripe account cannot see the Prices, so the run stops
+ * there instead of reading every member's Subscription as missing and cancelling it.
+ *
+ * Ended Subscriptions with no site subscription are skipped without another Stripe read, so
+ * the run does not grow with the account's history.
  *
  * The result, with the time of the last run with no failures, shows on Settings > Member
  * Access; a run with failures emails the alert address.
@@ -88,8 +96,23 @@ final class Reconciler {
 			return $summary;
 		}
 
+		foreach ( Store::get_stalled_event_ids() as $event_id ) {
+			Store::finish_event( $event_id, Store::STATE_FAILED, 'The job stopped before it finished.' );
+			Worker::enqueue( $event_id );
+		}
+
+		$approved_prices = (array) Settings::get( 'approved_prices' );
+		try {
+			self::check_prices( $approved_prices );
+		} catch ( \Throwable $e ) {
+			$summary['failures'] = 1;
+			$summary['error']    = 'The Stripe key, account or mode does not match the approved Prices. Nothing was changed.';
+			self::log_failure( '', $e );
+			return self::finish( $summary );
+		}
+
 		$seen = [];
-		foreach ( (array) Settings::get( 'approved_prices' ) as $price_id ) {
+		foreach ( $approved_prices as $price_id ) {
 			try {
 				$subscriptions = Stripe_Api::get_subscriptions_for_price( $price_id );
 			} catch ( \Throwable $e ) {
@@ -99,7 +122,10 @@ final class Reconciler {
 			}
 			foreach ( $subscriptions as $subscription ) {
 				$seen[ $subscription['id'] ] = true;
-				self::sync_one( $subscription['id'], $summary );
+				if ( Status_Map::ACTIVE !== Status_Map::site_status( $subscription ) && ! Member_Subscription::find( $subscription['id'] ) ) {
+					continue;
+				}
+				self::sync_one( $subscription['id'], $summary, null, $subscription );
 			}
 		}
 
@@ -110,6 +136,34 @@ final class Reconciler {
 			}
 		}
 
+		return self::finish( $summary );
+	}
+
+	/**
+	 * Check that every approved Price exists for the saved key, in the configured mode.
+	 *
+	 * @param string[] $price_ids Approved Price IDs.
+	 *
+	 * @throws \RuntimeException When a Price is in the other mode. Stripe throws when the key cannot see it.
+	 */
+	private static function check_prices( array $price_ids ): void {
+		$live = 'live' === Settings::get( 'mode' );
+		foreach ( $price_ids as $price_id ) {
+			$price = Stripe_Api::get_price( $price_id );
+			if ( (bool) ( $price['livemode'] ?? false ) !== $live ) {
+				throw new \RuntimeException( 'Price ' . $price_id . ' is not in the configured mode.' );
+			}
+		}
+	}
+
+	/**
+	 * Record the run's summary, alert on failures, and prune old rows.
+	 *
+	 * @param array $summary Summary.
+	 *
+	 * @return array The summary, with its finish time and last success.
+	 */
+	private static function finish( array $summary ): array {
 		$summary['finished'] = gmdate( 'c' );
 		if ( 0 === $summary['failures'] ) {
 			$summary['last_success'] = $summary['finished'];
@@ -129,13 +183,17 @@ final class Reconciler {
 	 * @param string                $subscription_id   Stripe Subscription ID.
 	 * @param array                 $summary           Summary, updated in place.
 	 * @param \WC_Subscription|null $site_subscription Linked site subscription the Price lists did not return.
+	 * @param array|null            $subscription      The Subscription as listed from Stripe.
 	 */
-	private static function sync_one( string $subscription_id, array &$summary, $site_subscription = null ): void {
+	private static function sync_one( string $subscription_id, array &$summary, $site_subscription = null, ?array $subscription = null ): void {
 		++$summary['checked'];
 		try {
-			if ( in_array( Provisioner::sync( $subscription_id, null, 'reconcile' ), [ 'created', 'updated' ], true ) ) {
+			if ( in_array( Provisioner::sync( $subscription_id, null, 'reconcile', $subscription ), [ 'created', 'updated' ], true ) ) {
 				++$summary['changed'];
 			}
+		} catch ( Lock_Exception $e ) {
+			// A webhook job is changing this member right now and will finish the work.
+			return;
 		} catch ( Conflict_Exception $e ) {
 			++$summary['conflicts'];
 			Store::log(

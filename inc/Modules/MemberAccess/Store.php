@@ -75,6 +75,12 @@ final class Store {
 	const STATE_DEAD = 'dead';
 
 	/**
+	 * Seconds a worker holds an event, and a job holds a Stripe Customer's lock. Longer than a
+	 * job's Stripe reads with their retries plus the subscription writes.
+	 */
+	const LEASE_SECONDS = 300;
+
+	/**
 	 * Initialize hooks.
 	 */
 	public static function init() {
@@ -194,17 +200,26 @@ final class Store {
 	 *
 	 * @return string `queue` for a new event, `requeue` for one that failed and Stripe resent,
 	 *                `skip` for one that succeeded or is being processed.
+	 *
+	 * @throws \RuntimeException When the event cannot be recorded, so the webhook answers with an
+	 *                           error and Stripe sends the event again.
 	 */
 	public static function receive_event( string $event_id, string $event_type, string $object_id ): string {
 		global $wpdb;
 		$table = self::get_table_name( 'events' );
 
 		$inserted = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$table} (event_id, event_type, object_id, state, attempts, created_at, updated_at) VALUES (%s, %s, %s, %s, 0, %s, %s)", $event_id, $event_type, $object_id, self::STATE_QUEUED, self::now(), self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		if ( false === $inserted ) {
+			throw new \RuntimeException( 'Could not record the event.' );
+		}
 		if ( $inserted ) {
 			return 'queue';
 		}
 
 		$state = $wpdb->get_var( $wpdb->prepare( "SELECT state FROM {$table} WHERE event_id = %s", $event_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		if ( null === $state ) {
+			throw new \RuntimeException( 'Could not read the event.' );
+		}
 		if ( in_array( $state, [ self::STATE_FAILED, self::STATE_DEAD ], true ) ) {
 			$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET state = %s, attempts = 0, updated_at = %s WHERE event_id = %s", self::STATE_QUEUED, self::now(), $event_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 			return 'requeue';
@@ -223,7 +238,7 @@ final class Store {
 	 *
 	 * @return array|null The claimed row, or null when it is done or another worker holds it.
 	 */
-	public static function claim_event( string $event_id, int $lease = 300 ): ?array {
+	public static function claim_event( string $event_id, int $lease = self::LEASE_SECONDS ): ?array {
 		global $wpdb;
 		$table = self::get_table_name( 'events' );
 
@@ -256,6 +271,31 @@ final class Store {
 	}
 
 	/**
+	 * Put a claimed event back in the queue without counting the attempt.
+	 *
+	 * @param string $event_id Event ID.
+	 */
+	public static function release_event( string $event_id ): void {
+		global $wpdb;
+		$table = self::get_table_name( 'events' );
+		$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET state = %s, lease_until = NULL, attempts = GREATEST(attempts - 1, 0), updated_at = %s WHERE event_id = %s", self::STATE_QUEUED, self::now(), $event_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+	}
+
+	/**
+	 * IDs of events whose job stopped mid-way: still processing after the lease ran out.
+	 *
+	 * Action Scheduler does not retry an action whose PHP process died, and Stripe already had
+	 * its 200, so these are found and queued again by the reconciliation.
+	 *
+	 * @return string[]
+	 */
+	public static function get_stalled_event_ids(): array {
+		global $wpdb;
+		$table = self::get_table_name( 'events' );
+		return $wpdb->get_col( $wpdb->prepare( "SELECT event_id FROM {$table} WHERE state = %s AND lease_until < %s", self::STATE_PROCESSING, self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+	}
+
+	/**
 	 * Events on the failed-events list, newest first.
 	 *
 	 * @param int $limit Most rows to return.
@@ -278,7 +318,7 @@ final class Store {
 	 *
 	 * @return bool False when another job holds a live lease.
 	 */
-	public static function lock( string $key, int $lease = 120 ): bool {
+	public static function lock( string $key, int $lease = self::LEASE_SECONDS ): bool {
 		global $wpdb;
 		$table = self::get_table_name( 'locks' );
 		$wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE lock_key = %s AND lease_until < %s", $key, self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared

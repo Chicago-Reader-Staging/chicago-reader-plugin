@@ -15,7 +15,8 @@ defined( 'ABSPATH' ) || exit;
  * Each event is claimed with a lease, handled, and marked done. A failure is retried after a
  * growing delay (1, 2, 4 ... minutes, at most 6 hours) until the attempts setting is reached;
  * then the event goes on the failed-events list on Settings > Member Access and the alert
- * address gets an email. A conflict is never retried: it is logged and emailed at once.
+ * address gets an email. A conflict is never retried: it is logged and emailed at once. An
+ * event whose Stripe Customer is locked by another job goes back in the queue uncounted.
  */
 final class Worker {
 	/**
@@ -27,6 +28,11 @@ final class Worker {
 	 * Action Scheduler group for every action of this module.
 	 */
 	const ACTION_GROUP = 'chicago-reader-member-access';
+
+	/**
+	 * Seconds to wait before trying again an event whose Stripe Customer was locked.
+	 */
+	const LOCK_RETRY_DELAY = 30;
 
 	/**
 	 * Initialize hooks.
@@ -72,6 +78,9 @@ final class Worker {
 					'detail' => $row['event_type'] . ': ' . $outcome,
 				]
 			);
+		} catch ( Lock_Exception $e ) {
+			Store::release_event( $event_id );
+			self::enqueue( $event_id, self::LOCK_RETRY_DELAY );
 		} catch ( Conflict_Exception $e ) {
 			Store::finish_event( $event_id, Store::STATE_SUCCEEDED, $e->getMessage() );
 			Store::log(

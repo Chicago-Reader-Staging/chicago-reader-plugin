@@ -102,6 +102,17 @@ final class Stripe_Api {
 	}
 
 	/**
+	 * Retrieve a Price.
+	 *
+	 * @param string $price_id Price ID.
+	 *
+	 * @return array
+	 */
+	public static function get_price( string $price_id ): array {
+		return self::get_client()->prices->retrieve( $price_id )->toArray();
+	}
+
+	/**
 	 * Every Subscription for a Price, in any status, across all pages.
 	 *
 	 * @param string $price_id Price ID.

@@ -45,11 +45,16 @@ final class Accounts {
 		$customer_id = $customer['id'];
 
 		$user_id = Store::get_user_for_customer( $account, $customer_id );
-		if ( $user_id && get_userdata( $user_id ) ) {
+		$mapped  = $user_id ? get_userdata( $user_id ) : false;
+		if ( $mapped ) {
+			if ( ! Reader_Activation::is_user_reader( $mapped ) ) {
+				throw new Conflict_Exception( sprintf( 'The Stripe Customer is mapped to user %d, which is no longer a reader.', $user_id ) );
+			}
 			return $user_id;
 		}
 
-		$email = sanitize_email( (string) ( $details['email'] ?? ( $customer['email'] ?? '' ) ) );
+		// An empty value from the Checkout Session falls back to the Stripe Customer.
+		$email = sanitize_email( (string) ( empty( $details['email'] ) ? ( $customer['email'] ?? '' ) : $details['email'] ) );
 		if ( ! is_email( $email ) ) {
 			throw new \RuntimeException( 'The Stripe Customer has no valid email.' );
 		}
@@ -65,7 +70,7 @@ final class Accounts {
 
 		// Only after the lookup found nothing: for an existing email, register_reader() sends a
 		// sign-in link instead of creating an account.
-		$name    = trim( (string) ( $details['name'] ?? ( $customer['name'] ?? '' ) ) );
+		$name    = trim( (string) ( empty( $details['name'] ) ? ( $customer['name'] ?? '' ) : $details['name'] ) );
 		$created = Reader_Activation::register_reader( $email, $name, false, [ 'registration_method' => self::REGISTRATION_METHOD ] );
 		if ( ! $created || is_wp_error( $created ) ) {
 			throw new \RuntimeException( 'register_reader() did not create an account.' );

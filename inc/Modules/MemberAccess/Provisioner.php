@@ -23,28 +23,37 @@ final class Provisioner {
 	/**
 	 * Sync one Stripe Subscription.
 	 *
+	 * Stripe and WooCommerce failures surface as exceptions for the worker to retry, and
+	 * Accounts throws Conflict_Exception for a conflict.
+	 *
 	 * @param string     $subscription_id Stripe Subscription ID.
 	 * @param array|null $session         Checkout Session, for checkout.session.completed.
 	 * @param string     $source          Event ID or `reconcile`, for the log.
+	 * @param array|null $subscription    The Subscription, when the caller just listed it from Stripe.
 	 *
 	 * @return string Outcome: ignored, no_change, created or updated.
 	 *
-	 * @throws \RuntimeException On a failure to retry. Accounts throws Conflict_Exception on a conflict.
+	 * @throws Lock_Exception When another job holds the Stripe Customer's lock.
 	 */
-	public static function sync( string $subscription_id, ?array $session = null, string $source = '' ): string {
+	public static function sync( string $subscription_id, ?array $session = null, string $source = '', ?array $subscription = null ): string {
 		$account      = (string) Settings::get( 'stripe_account' );
-		$subscription = Stripe_Api::get_subscription( $subscription_id );
+		$subscription = $subscription ?? Stripe_Api::get_subscription( $subscription_id );
+		$quiet        = 'reconcile' === $source;
 		$context      = [
 			'source'          => $source,
 			'subscription_id' => $subscription_id,
 		];
 
 		if ( (bool) ( $subscription['livemode'] ?? false ) !== ( 'live' === Settings::get( 'mode' ) ) ) {
-			Store::log( 'ignored', $context + [ 'detail' => 'Wrong mode.' ] );
+			if ( ! $quiet ) {
+				Store::log( 'ignored', $context + [ 'detail' => 'Wrong mode.' ] );
+			}
 			return 'ignored';
 		}
 		if ( ! Status_Map::has_approved_price( $subscription, (array) Settings::get( 'approved_prices' ) ) ) {
-			Store::log( 'ignored', $context + [ 'detail' => 'No approved Price.' ] );
+			if ( ! $quiet ) {
+				Store::log( 'ignored', $context + [ 'detail' => 'No approved Price.' ] );
+			}
 			return 'ignored';
 		}
 
@@ -54,16 +63,21 @@ final class Provisioner {
 		$existing               = Member_Subscription::find( $subscription_id );
 
 		if ( ! $existing && Status_Map::ACTIVE !== $target ) {
-			Store::log( 'no_change', $context + [ 'detail' => 'Stripe status ' . $subscription['status'] ] );
+			if ( ! $quiet ) {
+				Store::log( 'no_change', $context + [ 'detail' => 'Stripe status ' . $subscription['status'] ] );
+			}
 			return 'no_change';
 		}
 
 		$lock_key = 'customer:' . $customer_id;
 		if ( ! Store::lock( $lock_key ) ) {
-			throw new \RuntimeException( 'Another job holds the lock for this Stripe Customer.' );
+			throw new Lock_Exception( 'Another job holds the lock for this Stripe Customer.' );
 		}
 
 		try {
+			// Look again under the lock: a job that held it may have just created the subscription.
+			$existing = Member_Subscription::find( $subscription_id );
+
 			$customer = Stripe_Api::get_customer( $customer_id );
 			if ( ! empty( $customer['deleted'] ) ) {
 				$customer = [
