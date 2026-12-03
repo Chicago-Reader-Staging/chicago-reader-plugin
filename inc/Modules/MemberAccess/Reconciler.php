@@ -25,7 +25,8 @@ defined( 'ABSPATH' ) || exit;
  * there instead of reading every member's Subscription as missing and cancelling it.
  *
  * Subscriptions whose site subscription already matches Stripe are skipped without another
- * Stripe read, so the run's cost grows with the day's changes, not with the member list.
+ * Stripe read or a lock. Stripe calls grow with the day's changes; database lookups still grow
+ * with the member list, one per open Subscription.
  *
  * The result, with the time of the last run with no failures, shows on Settings > Member
  * Access; a run with failures emails the alert address.
@@ -60,6 +61,23 @@ final class Reconciler {
 		if ( ! as_has_scheduled_action( self::RECONCILE_HOOK, [], Worker::ACTION_GROUP ) ) {
 			as_schedule_recurring_action( time() + HOUR_IN_SECONDS, DAY_IN_SECONDS, self::RECONCILE_HOOK, [], Worker::ACTION_GROUP );
 		}
+	}
+
+	/**
+	 * Whether a reconciliation action is running now.
+	 *
+	 * @return bool
+	 */
+	public static function is_running(): bool {
+		return (bool) as_get_scheduled_actions(
+			[
+				'hook'     => self::RECONCILE_HOOK,
+				'group'    => Worker::ACTION_GROUP,
+				'status'   => \ActionScheduler_Store::STATUS_RUNNING,
+				'per_page' => 1,
+			],
+			'ids'
+		);
 	}
 
 	/**
@@ -185,7 +203,7 @@ final class Reconciler {
 	/**
 	 * Whether a listed Subscription needs no work: its site subscription already has the status
 	 * Stripe implies, or it has none and Stripe does not count it as active. These are skipped
-	 * without a Stripe read or a lock, so one background run covers the whole member list;
+	 * without a Stripe read or a lock, so Stripe calls grow with the day's changes;
 	 * email and address changes reach the site through customer.updated instead.
 	 *
 	 * @param array $subscription Subscription as listed from Stripe.

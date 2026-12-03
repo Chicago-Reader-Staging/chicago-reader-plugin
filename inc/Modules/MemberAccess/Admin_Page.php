@@ -64,9 +64,14 @@ final class Admin_Page {
 			$rejected = Settings::save( wp_unslash( $_POST['chicago_reader_member_access'] ?? [] ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Settings::save() sanitizes each field.
 			$done     = 'saved';
 		} elseif ( 'reconcile' === $action ) {
-			// In the background: a full run can outlast a page request.
-			as_enqueue_async_action( Reconciler::RECONCILE_HOOK, [], Worker::ACTION_GROUP );
-			$done = 'reconcile_queued';
+			// In the background: a full run can outlast a page request. Two runs at once would
+			// overwrite each other's status, so a run already in progress is left to finish.
+			if ( Reconciler::is_running() ) {
+				$done = 'reconcile_running';
+			} else {
+				as_enqueue_async_action( Reconciler::RECONCILE_HOOK, [], Worker::ACTION_GROUP );
+				$done = 'reconcile_queued';
+			}
 		} elseif ( 'retry' === $action && ! empty( $_POST['event_id'] ) ) {
 			$event_id = sanitize_text_field( wp_unslash( $_POST['event_id'] ) );
 			Store::reset_event( $event_id );
@@ -125,6 +130,9 @@ final class Admin_Page {
 			<?php endif; ?>
 			<?php if ( 'retried' === $done ) : ?>
 				<div class="notice notice-success"><p><?php esc_html_e( 'The event is queued to run again.', 'chicago-reader' ); ?></p></div>
+			<?php endif; ?>
+			<?php if ( 'reconcile_running' === $done ) : ?>
+				<div class="notice notice-warning"><p><?php esc_html_e( 'A reconciliation is already running. Reload this page later to see the result.', 'chicago-reader' ); ?></p></div>
 			<?php endif; ?>
 			<?php if ( 'reconcile_queued' === $done ) : ?>
 				<div class="notice notice-info"><p><?php esc_html_e( 'Reconciliation is running in the background. Reload this page to see the result.', 'chicago-reader' ); ?></p></div>

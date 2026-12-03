@@ -59,7 +59,7 @@ final class My_Feature {
 
 **Comments** — every file has a file docblock with `@package ChicagoReader`. Every class docblock explains what the class is for and why it works the way it does, in full paragraphs. Every constant and property has its own docblock. Method docblocks have a one-line summary, a blank line before `@param`, a blank line before `@return`, and a blank line before `@throws`. Inline comments explain why, never what. Full sentences, ending with a period.
 
-**Code** — short array syntax `[ ]`. Return types on every new method except `init()`, which stays untyped as in Newspack's own example; a method that can return `true` or a `WP_Error` documents it with `@return` instead, since PHP 7.4 has no union types. Yoda conditions are not required. Every user-facing string is wrapped for translation with the `chicago-reader` text domain. Escape at output (`esc_html()`, `esc_attr()`, `esc_url()`).
+**Code** — short array syntax `[ ]`. Return types on every new method except `init()`, which stays untyped as in Newspack's own example; a method whose return has no single PHP 7 type (`true` or a `WP_Error`, or `mixed` such as a settings getter) documents it with `@return` instead, since PHP 7 has neither union types nor `mixed`. Yoda conditions are not required. Every user-facing string is wrapped for translation with the `chicago-reader` text domain. Escape at output (`esc_html()`, `esc_attr()`, `esc_url()`).
 
 **Standards** — PHP: WordPress-Extra, WordPress-Docs, WordPress-VIP-Go, via `phpcs.xml`. JS and SCSS: ESLint and Stylelint via `@wordpress/scripts`.
 

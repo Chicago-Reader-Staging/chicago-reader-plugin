@@ -191,7 +191,10 @@ final class Worker {
 	 * @return string
 	 */
 	public static function get_safe_message( \Throwable $e ): string {
-		return substr( preg_replace( '/\b(sk|rk|rkcs|whsec|pk)_[A-Za-z0-9_]+/', '[redacted]', get_class( $e ) . ': ' . $e->getMessage() ), 0, 1000 );
+		// Messages escaped where they were thrown, as Newspack does, are decoded to plain text here,
+		// so the admin page escapes them once and alert emails read cleanly.
+		$message = html_entity_decode( $e->getMessage(), ENT_QUOTES, 'UTF-8' );
+		return substr( preg_replace( '/\b(sk|rk|rkcs|whsec|pk)_[A-Za-z0-9_]+/', '[redacted]', get_class( $e ) . ': ' . $message ), 0, 1000 );
 	}
 
 	/**
