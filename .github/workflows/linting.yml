@@ -19,6 +19,8 @@ jobs:
                   php_extensions: mbstring
             - name: Lint PHP files
               run: composer run lint
+            - name: Run PHP unit tests
+              run: composer run test
 
         name: Linting PHP.
 

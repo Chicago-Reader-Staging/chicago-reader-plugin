@@ -1,5 +1,7 @@
 # Copilot instructions for Newspack custom plugins
 
+Repository conventions are in [AGENTS.md](../AGENTS.md); review against them as well as the points below.
+
 This is a custom WordPress plugin for the Newspack platform. Its code runs on live publisher production sites, so weigh security, correctness, and performance accordingly.
 
 ## Codebase context

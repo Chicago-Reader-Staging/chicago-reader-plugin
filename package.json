@@ -28,8 +28,15 @@
 	},
 	"prettier": "@wordpress/prettier-config",
 	"devDependencies": {
+		"@commitlint/cli": "^20.1.0",
+		"@commitlint/config-conventional": "^19.8.1",
 		"@wordpress/scripts": "*",
 		"husky": "^9.1.7",
 		"lint-staged": "^13.2.0"
+	},
+	"commitlint": {
+		"extends": [
+			"@commitlint/config-conventional"
+		]
 	}
 }
