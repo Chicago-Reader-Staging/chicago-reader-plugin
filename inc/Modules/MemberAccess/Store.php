@@ -340,6 +340,8 @@ final class Store {
 	 * @param int    $lease Lease length in seconds.
 	 *
 	 * @return string|null The token, or null when another job holds a live lease.
+	 *
+	 * @throws \RuntimeException When the lock cannot be written, so the attempt counts.
 	 */
 	public static function lock( string $key, int $lease = self::LEASE_SECONDS ): ?string {
 		global $wpdb;
@@ -347,7 +349,28 @@ final class Store {
 		$token = wp_generate_password( 32, false );
 		$wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE lock_key = %s AND lease_until < %s", $key, self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		$taken = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$table} (lock_key, token, lease_until) VALUES (%s, %s, %s)", $key, $token, self::now( $lease ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		if ( false === $taken ) {
+			throw new \RuntimeException( esc_html__( 'Could not write the lock.', 'chicago-reader' ) );
+		}
 		return $taken ? $token : null;
+	}
+
+	/**
+	 * Extend a lock's lease, if the token still holds it.
+	 *
+	 * Called right before a write, so a job that outlived its lease, during a slow Stripe
+	 * response, never writes after another job has taken the lock.
+	 *
+	 * @param string $key   Lock key.
+	 * @param string $token Token lock() returned.
+	 * @param int    $lease Lease length in seconds.
+	 *
+	 * @return bool False when the lock was lost.
+	 */
+	public static function renew_lock( string $key, string $token, int $lease = self::LEASE_SECONDS ): bool {
+		global $wpdb;
+		$table = self::get_table_name( 'locks' );
+		return (bool) $wpdb->query( $wpdb->prepare( "UPDATE {$table} SET lease_until = %s WHERE lock_key = %s AND token = %s", self::now( $lease ), $key, $token ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 
 	/**

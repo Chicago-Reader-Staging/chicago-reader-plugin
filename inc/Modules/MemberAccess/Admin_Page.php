@@ -57,14 +57,16 @@ final class Admin_Page {
 		}
 		check_admin_referer( self::NONCE_ACTION );
 
-		$action = sanitize_key( wp_unslash( $_POST['chicago_reader_member_access_action'] ) );
-		$done   = '';
+		$action   = sanitize_key( wp_unslash( $_POST['chicago_reader_member_access_action'] ) );
+		$done     = '';
+		$rejected = [];
 		if ( 'save' === $action ) {
-			Settings::save( wp_unslash( $_POST['chicago_reader_member_access'] ?? [] ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Settings::save() sanitizes each field.
-			$done = 'saved';
+			$rejected = Settings::save( wp_unslash( $_POST['chicago_reader_member_access'] ?? [] ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Settings::save() sanitizes each field.
+			$done     = 'saved';
 		} elseif ( 'reconcile' === $action ) {
-			Reconciler::run();
-			$done = 'reconciled';
+			// In the background: a full run can outlast a page request.
+			as_enqueue_async_action( Reconciler::RECONCILE_HOOK, [], Worker::ACTION_GROUP );
+			$done = 'reconcile_queued';
 		} elseif ( 'retry' === $action && ! empty( $_POST['event_id'] ) ) {
 			$event_id = sanitize_text_field( wp_unslash( $_POST['event_id'] ) );
 			Store::reset_event( $event_id );
@@ -75,8 +77,9 @@ final class Admin_Page {
 		wp_safe_redirect(
 			add_query_arg(
 				[
-					'page' => self::PAGE_SLUG,
-					'done' => $done,
+					'page'     => self::PAGE_SLUG,
+					'done'     => $done,
+					'rejected' => implode( ',', $rejected ),
 				],
 				admin_url( 'options-general.php' )
 			)
@@ -100,9 +103,26 @@ final class Admin_Page {
 			'webhook_secret'      => __( 'Webhook signing secret', 'chicago-reader' ),
 			'webhook_secret_next' => __( 'Next webhook signing secret, during a rotation', 'chicago-reader' ),
 		];
+		$labels   = [
+			'stripe_account'  => __( 'Stripe account ID', 'chicago-reader' ),
+			'approved_prices' => __( 'Approved Price IDs', 'chicago-reader' ),
+		];
+		$rejected = array_intersect_key( $labels, array_flip( explode( ',', sanitize_text_field( wp_unslash( $_GET['rejected'] ?? '' ) ) ) ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Display only.
+		$done     = sanitize_key( wp_unslash( $_GET['done'] ?? '' ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Display only.
 		?>
 		<div class="wrap">
 			<h1><?php esc_html_e( 'Member Access', 'chicago-reader' ); ?></h1>
+			<?php if ( $rejected ) : ?>
+				<div class="notice notice-error"><p>
+					<?php
+					/* translators: %s: field names. */
+					echo esc_html( sprintf( __( 'Not saved, because the value is not valid: %s. The saved value was kept.', 'chicago-reader' ), implode( ', ', $rejected ) ) );
+					?>
+				</p></div>
+			<?php endif; ?>
+			<?php if ( 'reconcile_queued' === $done ) : ?>
+				<div class="notice notice-info"><p><?php esc_html_e( 'Reconciliation is running in the background. Reload this page to see the result.', 'chicago-reader' ); ?></p></div>
+			<?php endif; ?>
 
 			<h2><?php esc_html_e( 'Reconciliation', 'chicago-reader' ); ?></h2>
 			<table class="widefat striped">
@@ -114,6 +134,7 @@ final class Admin_Page {
 					<tr><th><?php esc_html_e( 'Failures', 'chicago-reader' ); ?></th><td><?php echo (int) ( $status['failures'] ?? 0 ); ?></td></tr>
 					<tr><th><?php esc_html_e( 'Conflicts', 'chicago-reader' ); ?></th><td><?php echo (int) ( $status['conflicts'] ?? 0 ); ?></td></tr>
 					<tr><th><?php esc_html_e( 'Left alone: from another Stripe account or mode', 'chicago-reader' ); ?></th><td><?php echo (int) ( $status['other_stripe'] ?? 0 ); ?></td></tr>
+					<tr><th><?php esc_html_e( 'Error', 'chicago-reader' ); ?></th><td><?php echo esc_html( $status['error'] ?? '' ); ?></td></tr>
 				</tbody>
 			</table>
 			<form method="post">

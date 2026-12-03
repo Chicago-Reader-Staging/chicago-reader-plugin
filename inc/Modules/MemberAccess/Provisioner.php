@@ -39,6 +39,7 @@ final class Provisioner {
 	 *
 	 * @throws Lock_Exception     When another job holds the Stripe Customer's lock.
 	 * @throws Conflict_Exception When a person has to resolve the case.
+	 * @throws \RuntimeException  When the lock ran out before the write, so the attempt counts.
 	 */
 	public static function sync( string $subscription_id, ?array $session = null, string $source = '', ?array $subscription = null ): string {
 		$account      = (string) Settings::get( 'stripe_account' );
@@ -88,7 +89,7 @@ final class Provisioner {
 			$existing     = Member_Subscription::find( $subscription_id );
 			$subscription = Stripe_Api::get_subscription( $subscription_id );
 			$target       = Status_Map::site_status( $subscription );
-			if ( ! $existing && Status_Map::ACTIVE !== $target ) {
+			if ( ! $existing && ( Status_Map::ACTIVE !== $target || ! Status_Map::has_approved_price( $subscription, (array) Settings::get( 'approved_prices' ) ) ) ) {
 				return 'no_change';
 			}
 
@@ -136,6 +137,10 @@ final class Provisioner {
 			if ( $existing && Status_Map::ACTIVE === $target && in_array( $existing->get_status(), [ 'cancelled', 'expired' ], true ) && Status_Map::has_approved_price( $subscription, (array) Settings::get( 'approved_prices' ) ) ) {
 				Member_Subscription::retire( $existing );
 				$existing = null;
+			}
+
+			if ( ! Store::renew_lock( $lock_key, $lock_token ) ) {
+				throw new \RuntimeException( esc_html__( 'The lock for this Stripe Customer ran out before the write.', 'chicago-reader' ) );
 			}
 
 			$outcome = 'no_change';

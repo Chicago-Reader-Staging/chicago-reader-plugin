@@ -96,20 +96,33 @@ final class Settings {
 	/**
 	 * Save from the settings form.
 	 *
+	 * A value that fails validation keeps the saved value and is reported back, instead of
+	 * being saved as empty and switching the module off without a word.
+	 *
 	 * @param array $input Unslashed form values.
+	 *
+	 * @return string[] Keys of the fields that were rejected.
 	 */
-	public static function save( array $input ): void {
+	public static function save( array $input ): array {
 		$settings = self::get_all();
+		$rejected = [];
 
-		$settings['mode']               = 'live' === ( $input['mode'] ?? '' ) ? 'live' : 'test';
-		$settings['stripe_account']     = preg_match( '/^acct_[A-Za-z0-9]+$/', (string) ( $input['stripe_account'] ?? '' ) ) ? $input['stripe_account'] : '';
+		$settings['mode'] = 'live' === ( $input['mode'] ?? '' ) ? 'live' : 'test';
+
+		$account = trim( (string) ( $input['stripe_account'] ?? '' ) );
+		if ( '' === $account || preg_match( '/^acct_[A-Za-z0-9]+$/', $account ) ) {
+			$settings['stripe_account'] = $account;
+		} else {
+			$rejected[] = 'stripe_account';
+		}
+
 		$settings['member_product_id']  = absint( $input['member_product_id'] ?? 0 );
 		$settings['max_attempts']       = absint( $input['max_attempts'] ?? 0 );
 		$settings['log_retention_days'] = absint( $input['log_retention_days'] ?? 0 );
 		$settings['alert_email']        = sanitize_email( (string) ( $input['alert_email'] ?? '' ) );
 
-		$prices                      = preg_split( '/[\s,]+/', (string) ( $input['approved_prices'] ?? '' ) );
-		$settings['approved_prices'] = array_values(
+		$prices = array_values( array_filter( preg_split( '/[\s,]+/', trim( (string) ( $input['approved_prices'] ?? '' ) ) ) ) );
+		$valid  = array_values(
 			array_filter(
 				$prices,
 				function ( $price_id ) {
@@ -117,6 +130,11 @@ final class Settings {
 				}
 			)
 		);
+		if ( count( $valid ) === count( $prices ) ) {
+			$settings['approved_prices'] = $valid;
+		} else {
+			$rejected[] = 'approved_prices';
+		}
 
 		foreach ( self::SECRET_FIELDS as $field ) {
 			if ( ! empty( $input[ 'clear_' . $field ] ) ) {
@@ -130,6 +148,7 @@ final class Settings {
 		}
 
 		update_option( self::OPTION_NAME, $settings, false );
+		return $rejected;
 	}
 
 	/**

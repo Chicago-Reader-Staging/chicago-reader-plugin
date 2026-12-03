@@ -72,7 +72,8 @@ final class Member_Subscription {
 	}
 
 	/**
-	 * Every site subscription that carries a Stripe Subscription ID.
+	 * Every open site subscription that carries a Stripe Subscription ID. Ended ones are left
+	 * out, so the daily reconciliation does not load the whole history.
 	 *
 	 * @return \WC_Subscription[]
 	 */
@@ -80,7 +81,7 @@ final class Member_Subscription {
 		return wcs_get_subscriptions(
 			[
 				'subscriptions_per_page' => -1,
-				'subscription_status'    => 'any',
+				'subscription_status'    => [ 'active', 'on-hold', 'pending', 'pending-cancel' ],
 				'meta_query'             => [ // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query
 					[
 						'key'     => self::STRIPE_SUBSCRIPTION_META,

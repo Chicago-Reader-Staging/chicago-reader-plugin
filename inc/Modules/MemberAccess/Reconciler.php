@@ -24,8 +24,8 @@ defined( 'ABSPATH' ) || exit;
  * configured mode. A key from another Stripe account cannot see the Prices, so the run stops
  * there instead of reading every member's Subscription as missing and cancelling it.
  *
- * Ended Subscriptions with no site subscription are skipped without another Stripe read, so
- * the run does not grow with the account's history.
+ * Ended Subscriptions whose site subscription is missing or already ended are skipped
+ * without another Stripe read, so the run does not grow with the account's history.
  *
  * The result, with the time of the last run with no failures, shows on Settings > Member
  * Access; a run with failures emails the alert address.
@@ -123,7 +123,7 @@ final class Reconciler {
 			}
 			foreach ( $subscriptions as $subscription ) {
 				$seen[ $subscription['id'] ] = true;
-				if ( Status_Map::ACTIVE !== Status_Map::site_status( $subscription ) && ! Member_Subscription::find( $subscription['id'] ) ) {
+				if ( self::is_settled( $subscription ) ) {
 					continue;
 				}
 				self::sync_one( $subscription['id'], $summary, null, $subscription );
@@ -145,6 +145,27 @@ final class Reconciler {
 		}
 
 		return self::finish( $summary );
+	}
+
+	/**
+	 * Whether a listed Subscription needs no work: not active in Stripe, and with no site
+	 * subscription or one already ended. Former members are skipped this way without a Stripe
+	 * read or a lock, so the run does not grow with the account's history.
+	 *
+	 * @param array $subscription Subscription as listed from Stripe.
+	 *
+	 * @return bool
+	 */
+	private static function is_settled( array $subscription ): bool {
+		$target = Status_Map::site_status( $subscription );
+		if ( Status_Map::ACTIVE === $target ) {
+			return false;
+		}
+		$site_subscription = Member_Subscription::find( $subscription['id'] );
+		if ( ! $site_subscription ) {
+			return true;
+		}
+		return Status_Map::CANCELLED === $target && in_array( $site_subscription->get_status(), [ 'cancelled', 'expired' ], true );
 	}
 
 	/**
@@ -179,7 +200,10 @@ final class Reconciler {
 		} else {
 			$previous                = get_option( self::STATUS_OPTION, [] );
 			$summary['last_success'] = $previous['last_success'] ?? '';
-			Worker::send_alert( __( 'Member access reconciliation had failures', 'chicago-reader' ), wp_json_encode( $summary ) );
+			// Before setup is finished, the page shows why; no daily email.
+			if ( Settings::is_ready() ) {
+				Worker::send_alert( __( 'Member access reconciliation had failures', 'chicago-reader' ), wp_json_encode( $summary ) );
+			}
 		}
 		update_option( self::STATUS_OPTION, $summary, false );
 		Store::prune();
