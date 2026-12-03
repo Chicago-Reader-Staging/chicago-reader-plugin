@@ -43,7 +43,7 @@ final class Staging_Guard {
 	/**
 	 * Remove the older Mailchimp key option, once, on staging only.
 	 */
-	public static function remove_legacy_mailchimp_key() {
+	public static function remove_legacy_mailchimp_key(): void {
 		if ( ! self::is_staging_host( (string) wp_parse_url( home_url(), PHP_URL_HOST ) ) || get_option( self::DONE_OPTION ) ) {
 			return;
 		}

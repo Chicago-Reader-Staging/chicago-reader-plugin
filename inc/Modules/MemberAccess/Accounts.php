@@ -36,21 +36,29 @@ final class Accounts {
 	 * @param array  $customer Stripe Customer.
 	 * @param array  $details  Email and name from the Checkout Session, when there is one.
 	 *
-	 * @return int User ID.
+	 * @return array user_id, and matched_by: mapping, email or created.
 	 *
 	 * @throws Conflict_Exception When the email belongs to an account that is not a reader.
 	 * @throws \RuntimeException  When the account cannot be created.
 	 */
-	public static function find_or_create( string $account, array $customer, array $details = [] ): int {
+	public static function find_or_create( string $account, array $customer, array $details = [] ): array {
 		$customer_id = $customer['id'];
+		$context     = [ 'customer_id' => $customer_id ];
 
 		$user_id = Store::get_user_for_customer( $account, $customer_id );
-		$mapped  = $user_id ? get_userdata( $user_id ) : false;
-		if ( $mapped ) {
-			if ( ! Reader_Activation::is_user_reader( $mapped ) ) {
-				throw new Conflict_Exception( sprintf( 'The Stripe Customer is mapped to user %d, which is no longer a reader.', $user_id ) );
+		if ( $user_id ) {
+			$mapped = get_userdata( $user_id );
+			if ( ! $mapped ) {
+				// The user was deleted: drop the mapping and look the Customer up again.
+				Store::unmap_customer( $account, $customer_id );
+			} elseif ( ! Reader_Activation::is_user_reader( $mapped ) ) {
+				throw new Conflict_Exception( sprintf( 'The Stripe Customer is mapped to user %d, which is no longer a reader.', $user_id ), $context + [ 'user_id' => $user_id ] );
+			} else {
+				return [
+					'user_id'    => $user_id,
+					'matched_by' => 'mapping',
+				];
 			}
-			return $user_id;
 		}
 
 		// An empty value from the Checkout Session falls back to the Stripe Customer.
@@ -62,10 +70,13 @@ final class Accounts {
 		$user = get_user_by( 'email', $email );
 		if ( $user ) {
 			if ( ! Reader_Activation::is_user_reader( $user ) ) {
-				throw new Conflict_Exception( sprintf( 'The checkout email belongs to user %d, which is not a reader.', $user->ID ) );
+				throw new Conflict_Exception( sprintf( 'The checkout email belongs to user %d, which is not a reader.', $user->ID ), $context + [ 'user_id' => (int) $user->ID ] );
 			}
 			Store::map_customer( $account, $customer_id, $user->ID );
-			return (int) $user->ID;
+			return [
+				'user_id'    => (int) $user->ID,
+				'matched_by' => 'email',
+			];
 		}
 
 		// Only after the lookup found nothing: for an existing email, register_reader() sends a
@@ -94,7 +105,10 @@ final class Accounts {
 				'user_id'     => $user_id,
 			]
 		);
-		return $user_id;
+		return [
+			'user_id'    => $user_id,
+			'matched_by' => 'created',
+		];
 	}
 
 	/**
@@ -138,6 +152,17 @@ final class Accounts {
 	}
 
 	/**
+	 * Whether a user has a shipping address on file.
+	 *
+	 * @param int $user_id User ID.
+	 *
+	 * @return bool
+	 */
+	public static function has_shipping_address( int $user_id ): bool {
+		return '' !== (string) get_user_meta( $user_id, 'shipping_address_1', true );
+	}
+
+	/**
 	 * Log a conflict when the Stripe Customer's email differs from the login email.
 	 *
 	 * @param int   $user_id  User ID.
@@ -147,8 +172,7 @@ final class Accounts {
 		$user  = get_userdata( $user_id );
 		$email = (string) ( $customer['email'] ?? '' );
 		if ( $user && $email && strtolower( $user->user_email ) !== strtolower( $email ) ) {
-			Store::log(
-				'conflict',
+			Store::log_conflict(
 				[
 					'customer_id' => $customer['id'],
 					'user_id'     => $user_id,

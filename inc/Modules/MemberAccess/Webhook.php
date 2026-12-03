@@ -65,7 +65,7 @@ final class Webhook {
 	/**
 	 * Register the route.
 	 */
-	public static function register_routes() {
+	public static function register_routes(): void {
 		register_rest_route(
 			self::API_NAMESPACE,
 			self::ROUTE,
@@ -87,7 +87,7 @@ final class Webhook {
 	 *
 	 * @return true|\WP_Error
 	 */
-	public static function api_validate_webhook( $request ) {
+	public static function api_validate_webhook( \WP_REST_Request $request ) {
 		if ( ! Settings::is_ready() ) {
 			return new \WP_Error( 'chicago_reader_member_access_not_configured', esc_html__( 'Member Access is not configured.', 'chicago-reader' ), [ 'status' => 503 ] );
 		}
@@ -106,7 +106,7 @@ final class Webhook {
 	 *
 	 * @return \WP_REST_Response
 	 */
-	public static function api_receive_event( $request ) {
+	public static function api_receive_event( \WP_REST_Request $request ): \WP_REST_Response {
 		$event                = self::$verified_event;
 		self::$verified_event = null;
 		$ignored              = new \WP_REST_Response(
@@ -138,8 +138,10 @@ final class Webhook {
 			// Not a 2xx, so Stripe sends the event again.
 			return new \WP_REST_Response( [ 'error' => 'not_recorded' ], 500 );
 		}
-		if ( 'skip' !== $action ) {
+		if ( 'queue' === $action ) {
 			Worker::enqueue( $event['id'] );
+		} elseif ( 'requeue' === $action ) {
+			Worker::ensure_queued( $event['id'] );
 		}
 		return new \WP_REST_Response( [ 'received' => true ] );
 	}
@@ -151,13 +153,13 @@ final class Webhook {
 	 *
 	 * @return bool
 	 */
-	public static function filter_password_protected_is_active( $is_active ) {
+	public static function filter_password_protected_is_active( $is_active ): bool {
 		if ( ! $is_active ) {
-			return $is_active;
+			return false;
 		}
 		$method = isset( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) ) : '';
 		$uri    = isset( $_SERVER['REQUEST_URI'] ) ? esc_url_raw( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '';
-		return self::is_webhook_request( $method, $uri, rest_get_url_prefix(), (string) wp_parse_url( home_url( '/' ), PHP_URL_PATH ) ) ? false : $is_active;
+		return ! self::is_webhook_request( $method, $uri, rest_get_url_prefix(), (string) wp_parse_url( home_url( '/' ), PHP_URL_PATH ) );
 	}
 
 	/**

@@ -23,13 +23,25 @@ defined( 'ABSPATH' ) || exit;
  * data (active subscriptions, access) on their own.
  *
  * Each site subscription stores its Stripe Subscription ID, so one Stripe Subscription never
- * makes two site subscriptions, and a subscription added by hand (no ID) is never touched.
+ * makes two site subscriptions, and a subscription added by hand (no ID) is never touched. It
+ * also stores the Stripe account and mode it came from, so a site subscription is cancelled
+ * as missing only when the current settings point at that same account and mode.
  */
 final class Member_Subscription {
 	/**
 	 * Subscription meta holding the Stripe Subscription ID.
 	 */
 	const STRIPE_SUBSCRIPTION_META = '_chicago_reader_stripe_subscription_id';
+
+	/**
+	 * Subscription meta holding the Stripe account ID the subscription came from.
+	 */
+	const STRIPE_ACCOUNT_META = '_chicago_reader_stripe_account';
+
+	/**
+	 * Subscription meta holding the Stripe mode the subscription came from: test or live.
+	 */
+	const STRIPE_MODE_META = '_chicago_reader_stripe_mode';
 
 	/**
 	 * Subscription meta holding a Stripe Subscription ID that no longer controls the subscription.
@@ -43,7 +55,7 @@ final class Member_Subscription {
 	 *
 	 * @return \WC_Subscription|null
 	 */
-	public static function find( string $stripe_subscription_id ) {
+	public static function find( string $stripe_subscription_id ): ?\WC_Subscription {
 		$found = wcs_get_subscriptions(
 			[
 				'subscriptions_per_page' => 1,
@@ -90,7 +102,7 @@ final class Member_Subscription {
 	 *
 	 * @throws \RuntimeException On any failure. Nothing half-made is left behind.
 	 */
-	public static function create( int $user_id, string $stripe_subscription_id, int $start ) {
+	public static function create( int $user_id, string $stripe_subscription_id, int $start ): \WC_Subscription {
 		$product = wc_get_product( (int) Settings::get( 'member_product_id' ) );
 		if ( ! $product || 'publish' !== $product->get_status() ) {
 			throw new \RuntimeException( 'The member product is missing or not published.' );
@@ -125,6 +137,8 @@ final class Member_Subscription {
 
 			$subscription->update_dates( [ 'next_payment' => gmdate( 'Y-m-d H:i:s', self::get_next_payment_after_now( $start, $interval, $period ) ) ] );
 			$subscription->update_meta_data( self::STRIPE_SUBSCRIPTION_META, $stripe_subscription_id );
+			$subscription->update_meta_data( self::STRIPE_ACCOUNT_META, (string) Settings::get( 'stripe_account' ) );
+			$subscription->update_meta_data( self::STRIPE_MODE_META, (string) Settings::get( 'mode' ) );
 			$subscription->save();
 			$subscription->update_status( 'active' );
 		} catch ( \Throwable $e ) {
@@ -162,7 +176,7 @@ final class Member_Subscription {
 	 *
 	 * @return bool Whether the status changed.
 	 */
-	public static function apply_status( $subscription, string $target ): bool {
+	public static function apply_status( \WC_Subscription $subscription, string $target ): bool {
 		$status = $subscription->get_status();
 		if ( Status_Map::ACTIVE === $target && in_array( $status, [ 'on-hold', 'pending' ], true ) ) {
 			$subscription->update_status( 'active' );
@@ -187,10 +201,22 @@ final class Member_Subscription {
 	 *
 	 * @param \WC_Subscription $subscription Site subscription.
 	 */
-	public static function retire( $subscription ): void {
+	public static function retire( \WC_Subscription $subscription ): void {
 		$stripe_subscription_id = (string) $subscription->get_meta( self::STRIPE_SUBSCRIPTION_META );
 		$subscription->delete_meta_data( self::STRIPE_SUBSCRIPTION_META );
 		$subscription->update_meta_data( self::RETIRED_STRIPE_SUBSCRIPTION_META, $stripe_subscription_id );
 		$subscription->save();
+	}
+
+	/**
+	 * Whether a site subscription came from the Stripe account and mode now in the settings.
+	 *
+	 * @param \WC_Subscription $subscription Site subscription.
+	 *
+	 * @return bool
+	 */
+	public static function is_from_current_stripe( \WC_Subscription $subscription ): bool {
+		return (string) Settings::get( 'stripe_account' ) === (string) $subscription->get_meta( self::STRIPE_ACCOUNT_META )
+			&& (string) Settings::get( 'mode' ) === (string) $subscription->get_meta( self::STRIPE_MODE_META );
 	}
 }

@@ -38,7 +38,7 @@ final class Admin_Page {
 	/**
 	 * Add the page under Settings.
 	 */
-	public static function add_admin_menu() {
+	public static function add_admin_menu(): void {
 		add_options_page(
 			__( 'Member Access', 'chicago-reader' ),
 			__( 'Member Access', 'chicago-reader' ),
@@ -51,7 +51,7 @@ final class Admin_Page {
 	/**
 	 * Handle a form post: save settings, run reconciliation, or retry a failed event.
 	 */
-	public static function handle_post() {
+	public static function handle_post(): void {
 		if ( empty( $_POST['chicago_reader_member_access_action'] ) || ! current_user_can( 'manage_options' ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing -- The nonce is checked below, before anything changes.
 			return;
 		}
@@ -87,7 +87,7 @@ final class Admin_Page {
 	/**
 	 * Render the page.
 	 */
-	public static function render_admin_page() {
+	public static function render_admin_page(): void {
 		if ( ! current_user_can( 'manage_options' ) ) {
 			return;
 		}

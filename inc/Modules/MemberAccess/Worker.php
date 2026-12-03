@@ -56,11 +56,36 @@ final class Worker {
 	}
 
 	/**
+	 * Queue an event when no action for it is waiting.
+	 *
+	 * @param string $event_id Event ID.
+	 *
+	 * @return bool Whether an action was added.
+	 */
+	public static function ensure_queued( string $event_id ): bool {
+		$waiting = as_get_scheduled_actions(
+			[
+				'hook'     => self::PROCESS_EVENT_HOOK,
+				'args'     => [ $event_id ],
+				'group'    => self::ACTION_GROUP,
+				'status'   => \ActionScheduler_Store::STATUS_PENDING,
+				'per_page' => 1,
+			],
+			'ids'
+		);
+		if ( $waiting ) {
+			return false;
+		}
+		self::enqueue( $event_id );
+		return true;
+	}
+
+	/**
 	 * Process one event.
 	 *
 	 * @param string $event_id Event ID.
 	 */
-	public static function process( $event_id ) {
+	public static function process( $event_id ): void {
 		$event_id = (string) $event_id;
 		$row      = Store::claim_event( $event_id );
 		if ( ! $row ) {
@@ -83,12 +108,11 @@ final class Worker {
 			self::enqueue( $event_id, self::LOCK_RETRY_DELAY );
 		} catch ( Conflict_Exception $e ) {
 			Store::finish_event( $event_id, Store::STATE_SUCCEEDED, $e->getMessage() );
-			Store::log(
-				'conflict',
+			Store::log_conflict(
 				[
 					'source' => $event_id,
 					'detail' => $e->getMessage(),
-				]
+				] + $e->get_context()
 			);
 			self::send_alert( 'Member access conflict', $e->getMessage() . "\nEvent: " . $event_id );
 		} catch ( \Throwable $e ) {

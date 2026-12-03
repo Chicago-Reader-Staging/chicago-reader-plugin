@@ -16,8 +16,9 @@ defined( 'ABSPATH' ) || exit;
  * deploy. Once a day this lists every Subscription for each approved Price and runs it through
  * the same Provisioner::sync() the webhook uses, then checks each linked site subscription
  * whose Stripe Subscription the lists did not return, cancelling it when Stripe no longer has
- * it. Site subscriptions added by hand carry no Stripe ID and are never touched. Events whose
- * job stopped mid-way are queued again.
+ * it, but only when the site subscription came from the Stripe account and mode now in the
+ * settings. Site subscriptions added by hand carry no Stripe ID and are never touched.
+ * Unfinished events with no Action Scheduler action waiting are queued again.
  *
  * Before changing anything, every approved Price is read from Stripe and checked against the
  * configured mode. A key from another Stripe account cannot see the Prices, so the run stops
@@ -54,7 +55,7 @@ final class Reconciler {
 	/**
 	 * Schedule the daily run once.
 	 */
-	public static function schedule() {
+	public static function schedule(): void {
 		if ( ! as_has_scheduled_action( self::RECONCILE_HOOK, [], Worker::ACTION_GROUP ) ) {
 			as_schedule_recurring_action( time() + HOUR_IN_SECONDS, DAY_IN_SECONDS, self::RECONCILE_HOOK, [], Worker::ACTION_GROUP );
 		}
@@ -67,7 +68,7 @@ final class Reconciler {
 	 *
 	 *     wp chicago-reader member-access reconcile
 	 */
-	public static function cli_reconcile() {
+	public static function cli_reconcile(): void {
 		$summary = self::run();
 		\WP_CLI::log( wp_json_encode( $summary ) );
 		if ( $summary['failures'] ) {
@@ -96,9 +97,8 @@ final class Reconciler {
 			return $summary;
 		}
 
-		foreach ( Store::get_stalled_event_ids() as $event_id ) {
-			Store::finish_event( $event_id, Store::STATE_FAILED, 'The job stopped before it finished.' );
-			Worker::enqueue( $event_id );
+		foreach ( Store::get_unfinished_event_ids() as $event_id ) {
+			Worker::ensure_queued( $event_id );
 		}
 
 		$approved_prices = (array) Settings::get( 'approved_prices' );
@@ -196,16 +196,17 @@ final class Reconciler {
 			return;
 		} catch ( Conflict_Exception $e ) {
 			++$summary['conflicts'];
-			Store::log(
-				'conflict',
+			Store::log_conflict(
 				[
 					'source'          => 'reconcile',
 					'subscription_id' => $subscription_id,
 					'detail'          => $e->getMessage(),
-				]
+				] + $e->get_context()
 			);
 		} catch ( \Stripe\Exception\InvalidRequestException $e ) {
-			if ( $site_subscription && 404 === $e->getHttpStatus() ) {
+			// Cancel as missing only when the site subscription came from the account and mode the
+			// settings point at now; read with another account's or mode's key, every ID is a 404.
+			if ( $site_subscription && 404 === $e->getHttpStatus() && Member_Subscription::is_from_current_stripe( $site_subscription ) ) {
 				Member_Subscription::apply_status( $site_subscription, Status_Map::CANCELLED );
 				++$summary['changed'];
 				Store::log(

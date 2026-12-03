@@ -106,7 +106,7 @@ final class Store {
 	 * instead of leaving every write to fail. It is retried hourly, not on every request: a
 	 * database user without CREATE refuses it each time.
 	 */
-	public static function maybe_create_tables() {
+	public static function maybe_create_tables(): void {
 		if ( self::TABLE_VERSION === get_option( self::TABLE_VERSION_OPTION ) ) {
 			return;
 		}
@@ -149,6 +149,7 @@ final class Store {
 			) {$charset_collate};",
 			"CREATE TABLE {$locks} (
 				lock_key varchar(191) NOT NULL,
+				token char(32) NOT NULL,
 				lease_until datetime NOT NULL,
 				PRIMARY KEY  (lock_key)
 			) {$charset_collate};",
@@ -220,6 +221,10 @@ final class Store {
 		if ( null === $state ) {
 			throw new \RuntimeException( 'Could not read the event.' );
 		}
+		if ( self::STATE_QUEUED === $state ) {
+			// A queued event normally has its action waiting. The worker checks before adding one.
+			return 'requeue';
+		}
 		if ( in_array( $state, [ self::STATE_FAILED, self::STATE_DEAD ], true ) ) {
 			$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET state = %s, attempts = 0, updated_at = %s WHERE event_id = %s", self::STATE_QUEUED, self::now(), $event_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 			return 'requeue';
@@ -282,17 +287,19 @@ final class Store {
 	}
 
 	/**
-	 * IDs of events whose job stopped mid-way: still processing after the lease ran out.
+	 * IDs of events that may have lost their Action Scheduler action.
 	 *
-	 * Action Scheduler does not retry an action whose PHP process died, and Stripe already had
-	 * its 200, so these are found and queued again by the reconciliation.
+	 * Action Scheduler does not retry an action whose PHP process died, and a request can stop
+	 * between recording an event and queueing it, while Stripe already had its 200. So the
+	 * reconciliation looks at every unfinished event: queued or failed ones, and processing
+	 * ones whose lease ran out. Worker::ensure_queued() adds an action only where none waits.
 	 *
 	 * @return string[]
 	 */
-	public static function get_stalled_event_ids(): array {
+	public static function get_unfinished_event_ids(): array {
 		global $wpdb;
 		$table = self::get_table_name( 'events' );
-		return $wpdb->get_col( $wpdb->prepare( "SELECT event_id FROM {$table} WHERE state = %s AND lease_until < %s", self::STATE_PROCESSING, self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		return $wpdb->get_col( $wpdb->prepare( "SELECT event_id FROM {$table} WHERE state IN (%s, %s) OR ( state = %s AND lease_until < %s )", self::STATE_QUEUED, self::STATE_FAILED, self::STATE_PROCESSING, self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 
 	/**
@@ -311,28 +318,39 @@ final class Store {
 	/**
 	 * Take a lock with a lease.
 	 *
-	 * An expired lease is cleared first, so a lock left by a stopped job frees itself.
+	 * An expired lease is cleared first, so a lock left by a stopped job frees itself. The
+	 * token returned is the holder's proof: unlock() deletes the row only with it, so a job
+	 * whose lease ran out cannot remove a lock another job has taken since.
 	 *
 	 * @param string $key   Lock key.
 	 * @param int    $lease Lease length in seconds.
 	 *
-	 * @return bool False when another job holds a live lease.
+	 * @return string|null The token, or null when another job holds a live lease.
 	 */
-	public static function lock( string $key, int $lease = self::LEASE_SECONDS ): bool {
+	public static function lock( string $key, int $lease = self::LEASE_SECONDS ): ?string {
 		global $wpdb;
 		$table = self::get_table_name( 'locks' );
+		$token = wp_generate_password( 32, false );
 		$wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE lock_key = %s AND lease_until < %s", $key, self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		return (bool) $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$table} (lock_key, lease_until) VALUES (%s, %s)", $key, self::now( $lease ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$taken = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$table} (lock_key, token, lease_until) VALUES (%s, %s, %s)", $key, $token, self::now( $lease ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		return $taken ? $token : null;
 	}
 
 	/**
-	 * Release a lock.
+	 * Release a lock held with the given token.
 	 *
-	 * @param string $key Lock key.
+	 * @param string $key   Lock key.
+	 * @param string $token Token lock() returned.
 	 */
-	public static function unlock( string $key ): void {
+	public static function unlock( string $key, string $token ): void {
 		global $wpdb;
-		$wpdb->delete( self::get_table_name( 'locks' ), [ 'lock_key' => $key ] ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$wpdb->delete( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			self::get_table_name( 'locks' ),
+			[
+				'lock_key' => $key,
+				'token'    => $token,
+			]
+		);
 	}
 
 	/**
@@ -360,6 +378,38 @@ final class Store {
 		global $wpdb;
 		$table = self::get_table_name( 'customers' );
 		$wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$table} (stripe_account, customer_id, user_id, created_at) VALUES (%s, %s, %d, %s)", $account, $customer_id, $user_id, self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+	}
+
+	/**
+	 * Remove a Stripe Customer's mapping, when its user no longer exists.
+	 *
+	 * @param string $account     Stripe account ID.
+	 * @param string $customer_id Stripe Customer ID.
+	 */
+	public static function unmap_customer( string $account, string $customer_id ): void {
+		global $wpdb;
+		$wpdb->delete( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			self::get_table_name( 'customers' ),
+			[
+				'stripe_account' => $account,
+				'customer_id'    => $customer_id,
+			]
+		);
+	}
+
+	/**
+	 * Log a conflict once. The same conflict found again, by a later event or the daily
+	 * reconciliation, adds no row, so new conflicts stay at the top of the Conflicts table.
+	 *
+	 * @param array $context source, customer_id, subscription_id, user_id, detail.
+	 */
+	public static function log_conflict( array $context ): void {
+		global $wpdb;
+		$table  = self::get_table_name( 'log' );
+		$exists = $wpdb->get_var( $wpdb->prepare( "SELECT id FROM {$table} WHERE outcome = 'conflict' AND customer_id = %s AND subscription_id = %s AND user_id = %d AND detail = %s LIMIT 1", (string) ( $context['customer_id'] ?? '' ), (string) ( $context['subscription_id'] ?? '' ), (int) ( $context['user_id'] ?? 0 ), substr( (string) ( $context['detail'] ?? '' ), 0, 2000 ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		if ( ! $exists ) {
+			self::log( 'conflict', $context );
+		}
 	}
 
 	/**
