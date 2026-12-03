@@ -229,7 +229,8 @@ final class Accounts {
 				[
 					'customer_id' => $customer['id'],
 					'user_id'     => $user_id,
-					'detail'      => __( 'The Stripe Customer email differs from the login email. The login email is unchanged.', 'chicago-reader' ),
+					/* translators: %s: Stripe Customer email. */
+					'detail'      => sprintf( __( 'The Stripe Customer email (%s) differs from the login email. The login email is unchanged.', 'chicago-reader' ), $email ),
 				]
 			);
 		}

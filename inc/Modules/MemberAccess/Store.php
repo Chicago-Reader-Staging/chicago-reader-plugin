@@ -203,7 +203,7 @@ final class Store {
 	 * @param string $object_id  ID of the object the worker reads from Stripe.
 	 *
 	 * @return string `queue` for a new event; `requeue` for a queued one; `run_now` for one
-	 *                waiting on a retry that Stripe resent, with its attempts kept, so it still
+	 *                waiting on a retry, or left by a job that died, that Stripe resent, with its attempts kept, so it still
 	 *                reaches the failed list; `requeue` for a dead one, with its attempts reset,
 	 *                as the admin Retry does; `skip` for one that succeeded or is being processed.
 	 *
@@ -222,15 +222,17 @@ final class Store {
 			return 'queue';
 		}
 
-		$state = $wpdb->get_var( $wpdb->prepare( "SELECT state FROM {$table} WHERE event_id = %s", $event_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		if ( null === $state ) {
+		$row = $wpdb->get_row( $wpdb->prepare( "SELECT state, lease_until FROM {$table} WHERE event_id = %s", $event_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		if ( null === $row ) {
 			throw new \RuntimeException( 'Could not read the event.' );
 		}
+		$state = $row->state;
 		if ( self::STATE_QUEUED === $state ) {
 			// A queued event normally has its action waiting. The worker checks before adding one.
 			return 'requeue';
 		}
-		if ( self::STATE_FAILED === $state ) {
+		// A job that died mid-run leaves its row processing with a lease that has run out.
+		if ( self::STATE_FAILED === $state || ( self::STATE_PROCESSING === $state && $row->lease_until < self::now() ) ) {
 			return 'run_now';
 		}
 		if ( self::STATE_DEAD === $state ) {
@@ -375,14 +377,11 @@ final class Store {
 	public static function renew_lock( string $key, string $token, int $lease = self::LEASE_SECONDS ): bool {
 		global $wpdb;
 		$table = self::get_table_name( 'locks' );
-		// Checked with a SELECT: an UPDATE in the same second as lock() changes no row, and MySQL
-		// would report that as zero rows even though the token still holds the lock.
-		$held = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE lock_key = %s AND token = %s AND lease_until >= %s", $key, $token, self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		if ( ! $held ) {
-			return false;
-		}
-		$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET lease_until = %s WHERE lock_key = %s AND token = %s", self::now( $lease ), $key, $token ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		return true;
+		// The UPDATE extends the lease only while it is still live, in one statement, so no other
+		// job can take the lock in between. Its row count is not used: in the same second as
+		// lock() it changes nothing and reports zero. The SELECT after it reads the outcome.
+		$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET lease_until = %s WHERE lock_key = %s AND token = %s AND lease_until >= %s", self::now( $lease ), $key, $token, self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		return (bool) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE lock_key = %s AND token = %s AND lease_until >= %s", $key, $token, self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 
 	/**

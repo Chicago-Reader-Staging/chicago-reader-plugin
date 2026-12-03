@@ -47,6 +47,7 @@ final class Reconciler {
 	public static function init() {
 		add_action( self::RECONCILE_HOOK, [ __CLASS__, 'run' ] );
 		add_action( 'action_scheduler_init', [ __CLASS__, 'schedule' ] );
+		add_action( 'update_option_' . \ChicagoReader\Module_Loader::MODULES_OPTION_NAME, [ __CLASS__, 'maybe_unschedule' ], 10, 2 );
 		if ( defined( 'WP_CLI' ) && WP_CLI ) {
 			\WP_CLI::add_command( 'chicago-reader member-access reconcile', [ __CLASS__, 'cli_reconcile' ] );
 		}
@@ -59,6 +60,24 @@ final class Reconciler {
 		if ( ! as_has_scheduled_action( self::RECONCILE_HOOK, [], Worker::ACTION_GROUP ) ) {
 			as_schedule_recurring_action( time() + HOUR_IN_SECONDS, DAY_IN_SECONDS, self::RECONCILE_HOOK, [], Worker::ACTION_GROUP );
 		}
+	}
+
+	/**
+	 * Remove this module's scheduled actions when it is turned off at Settings > Custom Modules.
+	 *
+	 * The module is still loaded during the request that turns it off, so this is its last chance;
+	 * afterwards nothing handles the hooks. Events left unfinished are picked up by the first
+	 * reconciliation after the module is turned back on.
+	 *
+	 * @param mixed $old_value Previous active module files.
+	 * @param mixed $new_value New active module files.
+	 */
+	public static function maybe_unschedule( $old_value, $new_value ): void {
+		if ( in_array( __DIR__ . '/module.php', (array) $new_value, true ) ) {
+			return;
+		}
+		as_unschedule_all_actions( self::RECONCILE_HOOK, [], Worker::ACTION_GROUP );
+		as_unschedule_all_actions( Worker::PROCESS_EVENT_HOOK, null, Worker::ACTION_GROUP );
 	}
 
 	/**
@@ -92,6 +111,22 @@ final class Reconciler {
 			// Linked site subscriptions from another Stripe account or mode, left alone.
 			'other_stripe' => 0,
 		];
+		// Recorded before any work, so a run killed partway shows as unfinished on the page and the
+		// next run sends an alert about it.
+		$previous = get_option( self::STATUS_OPTION, [] );
+		if ( ! empty( $previous['started'] ) && empty( $previous['finished'] ) && Settings::is_ready() ) {
+			/* translators: %s: start time. */
+			Worker::send_alert( __( 'Member access reconciliation did not finish', 'chicago-reader' ), sprintf( __( 'The run that started at %s stopped before it finished.', 'chicago-reader' ), $previous['started'] ) );
+		}
+		update_option(
+			self::STATUS_OPTION,
+			[
+				'started'      => $summary['started'],
+				'last_success' => $previous['last_success'] ?? '',
+			],
+			false
+		);
+
 		if ( ! Settings::is_ready() ) {
 			$summary['failures'] = 1;
 			$summary['error']    = __( 'Member Access is not configured.', 'chicago-reader' );
@@ -232,13 +267,17 @@ final class Reconciler {
 			return;
 		} catch ( Conflict_Exception $e ) {
 			++$summary['conflicts'];
-			Store::log_conflict(
+			$is_new = Store::log_conflict(
 				[
 					'source'          => 'reconcile',
 					'subscription_id' => $subscription_id,
 					'detail'          => $e->getMessage(),
 				] + $e->get_context()
 			);
+			if ( $is_new ) {
+				/* translators: 1: conflict, 2: Stripe Subscription ID. */
+				Worker::send_alert( __( 'Member access conflict', 'chicago-reader' ), sprintf( __( '%1$s Subscription: %2$s', 'chicago-reader' ), $e->getMessage(), $subscription_id ) );
+			}
 		} catch ( \Stripe\Exception\InvalidRequestException $e ) {
 			// Cancel as missing only when the site subscription came from the account and mode the
 			// settings point at now; read with another account's or mode's key, every ID is a 404.

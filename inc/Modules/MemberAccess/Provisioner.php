@@ -169,10 +169,10 @@ final class Provisioner {
 	/**
 	 * Handle customer.updated: copy the shipping address and check the email.
 	 *
+	 * Runs under the same Customer lock as sync(), which writes the same shipping address.
+	 *
 	 * @param array  $customer Stripe Customer, as read from Stripe.
 	 * @param string $source   Event ID.
-	 *
-	 * Runs under the same Customer lock as sync(), which writes the same shipping address.
 	 *
 	 * @return string Outcome: no_change or updated.
 	 *

@@ -134,7 +134,8 @@ final class Admin_Page {
 			<table class="widefat striped">
 				<tbody>
 					<tr><th><?php esc_html_e( 'Last run with no failures', 'chicago-reader' ); ?></th><td><?php echo esc_html( $status['last_success'] ?? '' ); ?></td></tr>
-					<tr><th><?php esc_html_e( 'Last run', 'chicago-reader' ); ?></th><td><?php echo esc_html( $status['finished'] ?? '' ); ?></td></tr>
+					<tr><th><?php esc_html_e( 'Last run started', 'chicago-reader' ); ?></th><td><?php echo esc_html( $status['started'] ?? '' ); ?></td></tr>
+					<tr><th><?php esc_html_e( 'Last run finished', 'chicago-reader' ); ?></th><td><?php echo esc_html( empty( $status['started'] ) || ! empty( $status['finished'] ) ? ( $status['finished'] ?? '' ) : __( 'Not finished', 'chicago-reader' ) ); ?></td></tr>
 					<tr><th><?php esc_html_e( 'Checked', 'chicago-reader' ); ?></th><td><?php echo (int) ( $status['checked'] ?? 0 ); ?></td></tr>
 					<tr><th><?php esc_html_e( 'Changed', 'chicago-reader' ); ?></th><td><?php echo (int) ( $status['changed'] ?? 0 ); ?></td></tr>
 					<tr><th><?php esc_html_e( 'Failures', 'chicago-reader' ); ?></th><td><?php echo (int) ( $status['failures'] ?? 0 ); ?></td></tr>

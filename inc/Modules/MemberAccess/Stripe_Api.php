@@ -24,6 +24,13 @@ final class Stripe_Api {
 	const API_VERSION = '2026-08-26.dahlia';
 
 	/**
+	 * Subscription statuses the reconciliation lists. Ended ones are left out, so the listing
+	 * does not grow with history; an ended Subscription whose site subscription is still open
+	 * is caught by the reconciliation's pass over linked site subscriptions.
+	 */
+	const OPEN_STATUSES = [ 'active', 'trialing', 'past_due', 'unpaid', 'paused' ];
+
+	/**
 	 * Client for the saved key.
 	 *
 	 * @return \Stripe\StripeClient
@@ -35,9 +42,13 @@ final class Stripe_Api {
 		if ( '' === $key ) {
 			throw new \RuntimeException( esc_html__( 'No Stripe key is saved.', 'chicago-reader' ) );
 		}
+		// Every request names the saved account. Stripe serves it only when the key belongs to
+		// that account, so a key from another account fails every call instead of answering 404
+		// for each member's Subscription, which would read as cancelled.
 		return new \Stripe\StripeClient(
 			[
 				'api_key'             => $key,
+				'stripe_account'      => (string) Settings::get( 'stripe_account' ),
 				'stripe_version'      => self::API_VERSION,
 				'max_network_retries' => 2,
 			]
@@ -130,7 +141,7 @@ final class Stripe_Api {
 	}
 
 	/**
-	 * Every Subscription for a Price, in any status, across all pages.
+	 * Every open Subscription for a Price, across all pages.
 	 *
 	 * @param string $price_id Price ID.
 	 *
@@ -138,15 +149,17 @@ final class Stripe_Api {
 	 */
 	public static function get_subscriptions_for_price( string $price_id ): array {
 		$subscriptions = [];
-		$list          = self::get_client()->subscriptions->all(
-			[
-				'price'  => $price_id,
-				'status' => 'all',
-				'limit'  => 100,
-			]
-		);
-		foreach ( $list->autoPagingIterator() as $subscription ) {
-			$subscriptions[] = $subscription->toArray();
+		foreach ( self::OPEN_STATUSES as $status ) {
+			$list = self::get_client()->subscriptions->all(
+				[
+					'price'  => $price_id,
+					'status' => $status,
+					'limit'  => 100,
+				]
+			);
+			foreach ( $list->autoPagingIterator() as $subscription ) {
+				$subscriptions[] = $subscription->toArray();
+			}
 		}
 		return $subscriptions;
 	}
