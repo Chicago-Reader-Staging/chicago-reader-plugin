@@ -24,8 +24,8 @@ defined( 'ABSPATH' ) || exit;
  * configured mode. A key from another Stripe account cannot see the Prices, so the run stops
  * there instead of reading every member's Subscription as missing and cancelling it.
  *
- * Ended Subscriptions whose site subscription is missing or already ended are skipped
- * without another Stripe read, so the run does not grow with the account's history.
+ * Subscriptions whose site subscription already matches Stripe are skipped without another
+ * Stripe read, so the run's cost grows with the day's changes, not with the member list.
  *
  * The result, with the time of the last run with no failures, shows on Settings > Member
  * Access; a run with failures emails the alert address.
@@ -148,24 +148,27 @@ final class Reconciler {
 	}
 
 	/**
-	 * Whether a listed Subscription needs no work: not active in Stripe, and with no site
-	 * subscription or one already ended. Former members are skipped this way without a Stripe
-	 * read or a lock, so the run does not grow with the account's history.
+	 * Whether a listed Subscription needs no work: its site subscription already has the status
+	 * Stripe implies, or it has none and Stripe does not count it as active. These are skipped
+	 * without a Stripe read or a lock, so one background run covers the whole member list;
+	 * email and address changes reach the site through customer.updated instead.
 	 *
 	 * @param array $subscription Subscription as listed from Stripe.
 	 *
 	 * @return bool
 	 */
 	private static function is_settled( array $subscription ): bool {
-		$target = Status_Map::site_status( $subscription );
-		if ( Status_Map::ACTIVE === $target ) {
-			return false;
-		}
+		$target            = Status_Map::site_status( $subscription );
 		$site_subscription = Member_Subscription::find( $subscription['id'] );
 		if ( ! $site_subscription ) {
-			return true;
+			return Status_Map::ACTIVE !== $target;
 		}
-		return Status_Map::CANCELLED === $target && in_array( $site_subscription->get_status(), [ 'cancelled', 'expired' ], true );
+		$matching = [
+			Status_Map::ACTIVE    => [ 'active' ],
+			Status_Map::ON_HOLD   => [ 'on-hold' ],
+			Status_Map::CANCELLED => [ 'cancelled', 'expired' ],
+		];
+		return in_array( $site_subscription->get_status(), $matching[ $target ] ?? [], true );
 	}
 
 	/**

@@ -120,6 +120,12 @@ final class Admin_Page {
 					?>
 				</p></div>
 			<?php endif; ?>
+			<?php if ( 'saved' === $done && ! $rejected ) : ?>
+				<div class="notice notice-success"><p><?php esc_html_e( 'Settings saved.', 'chicago-reader' ); ?></p></div>
+			<?php endif; ?>
+			<?php if ( 'retried' === $done ) : ?>
+				<div class="notice notice-success"><p><?php esc_html_e( 'The event is queued to run again.', 'chicago-reader' ); ?></p></div>
+			<?php endif; ?>
 			<?php if ( 'reconcile_queued' === $done ) : ?>
 				<div class="notice notice-info"><p><?php esc_html_e( 'Reconciliation is running in the background. Reload this page to see the result.', 'chicago-reader' ); ?></p></div>
 			<?php endif; ?>

@@ -56,6 +56,16 @@ final class Worker {
 	}
 
 	/**
+	 * Run an event waiting on a delayed retry now, when Stripe resends it.
+	 *
+	 * @param string $event_id Event ID.
+	 */
+	public static function run_now( string $event_id ): void {
+		as_unschedule_all_actions( self::PROCESS_EVENT_HOOK, [ $event_id ], self::ACTION_GROUP );
+		self::enqueue( $event_id );
+	}
+
+	/**
 	 * Queue an event when no action for it is waiting.
 	 *
 	 * @param string $event_id Event ID.

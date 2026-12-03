@@ -39,7 +39,6 @@ final class Provisioner {
 	 *
 	 * @throws Lock_Exception     When another job holds the Stripe Customer's lock.
 	 * @throws Conflict_Exception When a person has to resolve the case.
-	 * @throws \RuntimeException  When the lock ran out before the write, so the attempt counts.
 	 */
 	public static function sync( string $subscription_id, ?array $session = null, string $source = '', ?array $subscription = null ): string {
 		$account      = (string) Settings::get( 'stripe_account' );
@@ -101,6 +100,16 @@ final class Provisioner {
 				];
 			}
 
+			// A checkout event can arrive before the Subscription is active, and the event that
+			// creates the site subscription then carries no session: read it from Stripe, before
+			// the account is matched, so the checkout's email and name are used.
+			if ( ! $session && ! $existing ) {
+				$session = Stripe_Api::get_checkout_session_for_subscription( $subscription_id );
+			}
+
+			// The Stripe reads above can be slow; nothing is written unless the lock still holds.
+			self::renew_lock_or_fail( $lock_key, $lock_token );
+
 			if ( $existing ) {
 				$user_id = (int) $existing->get_customer_id();
 				Store::map_customer( $account, $customer_id, $user_id );
@@ -120,11 +129,6 @@ final class Provisioner {
 			}
 			$context['user_id'] = $user_id;
 
-			// A checkout event can arrive before the Subscription is active, and the event that
-			// creates the site subscription then carries no session: read it from Stripe.
-			if ( ! $session && ! $existing ) {
-				$session = Stripe_Api::get_checkout_session_for_subscription( $subscription_id );
-			}
 			if ( $session ) {
 				$shipping = $session['collected_information']['shipping_details'] ?? ( $session['shipping_details'] ?? null );
 				if ( $shipping ) {
@@ -139,9 +143,7 @@ final class Provisioner {
 				$existing = null;
 			}
 
-			if ( ! Store::renew_lock( $lock_key, $lock_token ) ) {
-				throw new \RuntimeException( esc_html__( 'The lock for this Stripe Customer ran out before the write.', 'chicago-reader' ) );
-			}
+			self::renew_lock_or_fail( $lock_key, $lock_token );
 
 			$outcome = 'no_change';
 			if ( ! $existing ) {
@@ -170,9 +172,34 @@ final class Provisioner {
 	 * @param array  $customer Stripe Customer, as read from Stripe.
 	 * @param string $source   Event ID.
 	 *
+	 * Runs under the same Customer lock as sync(), which writes the same shipping address.
+	 *
 	 * @return string Outcome: no_change or updated.
+	 *
+	 * @throws Lock_Exception When another job holds the Stripe Customer's lock.
 	 */
 	public static function sync_customer( array $customer, string $source ): string {
+		$lock_key   = 'customer:' . $customer['id'];
+		$lock_token = Store::lock( $lock_key );
+		if ( null === $lock_token ) {
+			throw new Lock_Exception( 'Another job holds the lock for this Stripe Customer.' );
+		}
+		try {
+			return self::sync_customer_locked( $customer, $source );
+		} finally {
+			Store::unlock( $lock_key, $lock_token );
+		}
+	}
+
+	/**
+	 * The work of sync_customer(), with the lock held.
+	 *
+	 * @param array  $customer Stripe Customer, as read from Stripe.
+	 * @param string $source   Event ID.
+	 *
+	 * @return string Outcome: no_change or updated.
+	 */
+	private static function sync_customer_locked( array $customer, string $source ): string {
 		$account = (string) Settings::get( 'stripe_account' );
 		$user_id = Store::get_user_for_customer( $account, $customer['id'] );
 		if ( ! $user_id ) {
@@ -203,5 +230,19 @@ final class Provisioner {
 			]
 		);
 		return 'updated';
+	}
+
+	/**
+	 * Extend the Customer lock, or stop: a job that outlived its lease must not write.
+	 *
+	 * @param string $lock_key   Lock key.
+	 * @param string $lock_token Token Store::lock() returned.
+	 *
+	 * @throws \RuntimeException When the lock was lost, so the attempt counts.
+	 */
+	private static function renew_lock_or_fail( string $lock_key, string $lock_token ): void {
+		if ( ! Store::renew_lock( $lock_key, $lock_token ) ) {
+			throw new \RuntimeException( esc_html__( 'The lock for this Stripe Customer ran out before the write.', 'chicago-reader' ) );
+		}
 	}
 }

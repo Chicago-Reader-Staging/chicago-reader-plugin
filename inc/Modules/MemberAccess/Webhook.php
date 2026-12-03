@@ -142,6 +142,8 @@ final class Webhook {
 			Worker::enqueue( $event['id'] );
 		} elseif ( 'requeue' === $action ) {
 			Worker::ensure_queued( $event['id'] );
+		} elseif ( 'run_now' === $action ) {
+			Worker::run_now( $event['id'] );
 		}
 		return new \WP_REST_Response( [ 'received' => true ] );
 	}

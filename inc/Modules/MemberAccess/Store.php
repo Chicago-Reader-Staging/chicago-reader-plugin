@@ -202,8 +202,10 @@ final class Store {
 	 * @param string $event_type Stripe event type.
 	 * @param string $object_id  ID of the object the worker reads from Stripe.
 	 *
-	 * @return string `queue` for a new event, `requeue` for one that failed and Stripe resent,
-	 *                `skip` for one that succeeded or is being processed.
+	 * @return string `queue` for a new event; `requeue` for a queued one; `run_now` for one
+	 *                waiting on a retry that Stripe resent, with its attempts kept, so it still
+	 *                reaches the failed list; `requeue` for a dead one, with its attempts reset,
+	 *                as the admin Retry does; `skip` for one that succeeded or is being processed.
 	 *
 	 * @throws \RuntimeException When the event cannot be recorded, so the webhook answers with an
 	 *                           error and Stripe sends the event again.
@@ -228,7 +230,10 @@ final class Store {
 			// A queued event normally has its action waiting. The worker checks before adding one.
 			return 'requeue';
 		}
-		if ( in_array( $state, [ self::STATE_FAILED, self::STATE_DEAD ], true ) ) {
+		if ( self::STATE_FAILED === $state ) {
+			return 'run_now';
+		}
+		if ( self::STATE_DEAD === $state ) {
 			$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET state = %s, attempts = 0, updated_at = %s WHERE event_id = %s", self::STATE_QUEUED, self::now(), $event_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 			return 'requeue';
 		}
@@ -370,7 +375,14 @@ final class Store {
 	public static function renew_lock( string $key, string $token, int $lease = self::LEASE_SECONDS ): bool {
 		global $wpdb;
 		$table = self::get_table_name( 'locks' );
-		return (bool) $wpdb->query( $wpdb->prepare( "UPDATE {$table} SET lease_until = %s WHERE lock_key = %s AND token = %s", self::now( $lease ), $key, $token ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		// Checked with a SELECT: an UPDATE in the same second as lock() changes no row, and MySQL
+		// would report that as zero rows even though the token still holds the lock.
+		$held = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE lock_key = %s AND token = %s AND lease_until >= %s", $key, $token, self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		if ( ! $held ) {
+			return false;
+		}
+		$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET lease_until = %s WHERE lock_key = %s AND token = %s", self::now( $lease ), $key, $token ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		return true;
 	}
 
 	/**
@@ -506,6 +518,7 @@ final class Store {
 	 * Delete log rows and finished events older than the retention setting. 0 keeps everything.
 	 */
 	public static function prune(): void {
+		// Conflict rows are kept: log_conflict() reads them to send each alert once.
 		$days = (int) Settings::get( 'log_retention_days' );
 		if ( $days < 1 ) {
 			return;
@@ -514,7 +527,7 @@ final class Store {
 		$cutoff = self::now( -$days * DAY_IN_SECONDS );
 		$log    = self::get_table_name( 'log' );
 		$events = self::get_table_name( 'events' );
-		$wpdb->query( $wpdb->prepare( "DELETE FROM {$log} WHERE logged_at < %s", $cutoff ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$log} WHERE logged_at < %s AND outcome <> %s", $cutoff, 'conflict' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		$wpdb->query( $wpdb->prepare( "DELETE FROM {$events} WHERE state = %s AND updated_at < %s", self::STATE_SUCCEEDED, $cutoff ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 }
