@@ -17,8 +17,9 @@ defined( 'ABSPATH' ) || exit;
  * - events: one row per Stripe event, keyed by its ID, so a resent event is recognized and a
  *   finished one is never run twice. The state and lease let a job that stopped mid-way (PHP
  *   timeout, deploy) be picked up again once its lease runs out.
- * - customers: Stripe Customer to WordPress user. Rows are added, never overwritten, so one
- *   reader can hold several Stripe Customers (a second checkout makes a second Customer).
+ * - customers: Stripe Customer to WordPress user, with how the user was found (created by
+ *   this module, or matched by email). Rows are added, never overwritten, so one reader can
+ *   hold several Stripe Customers (a second checkout makes a second Customer).
  * - locks: one row per Stripe Customer while a job changes that member, so a webhook and the
  *   daily reconciliation never create two subscriptions for one member.
  * - log: what the module did and why, without secrets or request bodies.
@@ -37,7 +38,7 @@ final class Store {
 	/**
 	 * Option recording the schema version the tables were last brought up to.
 	 */
-	const TABLE_VERSION_OPTION = '_chicago_reader_member_access_table_version';
+	const TABLE_VERSION_OPTION = 'chicago_reader_member_access_table_version';
 
 	/**
 	 * Transient that holds back a failed table creation for an hour.
@@ -142,6 +143,7 @@ final class Store {
 				stripe_account varchar(100) NOT NULL,
 				customer_id varchar(100) NOT NULL,
 				user_id bigint(20) unsigned NOT NULL,
+				matched_by varchar(20) NOT NULL DEFAULT '',
 				created_at datetime NOT NULL,
 				PRIMARY KEY  (id),
 				UNIQUE KEY account_customer (stripe_account,customer_id),
@@ -276,6 +278,17 @@ final class Store {
 	}
 
 	/**
+	 * Put an event back in the queue with its attempts reset, for an administrator's retry.
+	 *
+	 * @param string $event_id Event ID.
+	 */
+	public static function reset_event( string $event_id ): void {
+		global $wpdb;
+		$table = self::get_table_name( 'events' );
+		$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET state = %s, attempts = 0, lease_until = NULL, last_error = NULL, updated_at = %s WHERE event_id = %s", self::STATE_QUEUED, self::now(), $event_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+	}
+
+	/**
 	 * Put a claimed event back in the queue without counting the attempt.
 	 *
 	 * @param string $event_id Event ID.
@@ -368,16 +381,31 @@ final class Store {
 	}
 
 	/**
+	 * How a Stripe Customer's user was found: created, email, or empty when unknown.
+	 *
+	 * @param string $account     Stripe account ID.
+	 * @param string $customer_id Stripe Customer ID.
+	 *
+	 * @return string
+	 */
+	public static function get_matched_by( string $account, string $customer_id ): string {
+		global $wpdb;
+		$table = self::get_table_name( 'customers' );
+		return (string) $wpdb->get_var( $wpdb->prepare( "SELECT matched_by FROM {$table} WHERE stripe_account = %s AND customer_id = %s", $account, $customer_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+	}
+
+	/**
 	 * Map a Stripe Customer to a user. An existing row for the Customer is kept as it is.
 	 *
 	 * @param string $account     Stripe account ID.
 	 * @param string $customer_id Stripe Customer ID.
 	 * @param int    $user_id     WordPress user ID.
+	 * @param string $matched_by  How the user was found: created or email.
 	 */
-	public static function map_customer( string $account, string $customer_id, int $user_id ): void {
+	public static function map_customer( string $account, string $customer_id, int $user_id, string $matched_by = '' ): void {
 		global $wpdb;
 		$table = self::get_table_name( 'customers' );
-		$wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$table} (stripe_account, customer_id, user_id, created_at) VALUES (%s, %s, %d, %s)", $account, $customer_id, $user_id, self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$table} (stripe_account, customer_id, user_id, matched_by, created_at) VALUES (%s, %s, %d, %s, %s)", $account, $customer_id, $user_id, $matched_by, self::now() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 
 	/**

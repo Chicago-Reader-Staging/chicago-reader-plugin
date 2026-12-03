@@ -69,7 +69,7 @@ final class My_Feature {
 
 **Newspack APIs** — read the class you intend to call in newspack-workspace, at the version installed on the site, rather than trusting a remembered signature. "Reader Activation" in code is "Audience Management" in the product: use the product name in anything a publisher or reader sees.
 
-**Commits** — Conventional commits (`<type>(<scope>): <subject>`), enforced by commitlint in the `commit-msg` hook. Subject on one line, max 72 chars, no body; `Co-Authored-By` trailers after a blank line. Types: `feat` and `fix` for publisher-visible change, otherwise `chore`, `ci`, `docs`, `test`, `refactor`, `perf`, `build`, `style`, `revert`. Reference the Linear issue (`NOI-123`) in PR descriptions.
+**Commits** — Conventional commits (`<type>(<scope>): <subject>`). The `commit-msg` hook runs commitlint with `@commitlint/config-conventional`, as newspack-workspace does, plus a 72-character subject limit. Subject on one line, no body (commitlint cannot tell a body from the trailers, so this one is by convention); `Co-Authored-By` trailers after a blank line. Types: `feat` and `fix` for publisher-visible change, otherwise `chore`, `ci`, `docs`, `test`, `refactor`, `perf`, `build`, `style`, `revert`. Reference the Linear issue (`NOI-123`) in PR descriptions.
 
 ## Security
 
@@ -91,7 +91,7 @@ npm run lint:js
 npm run lint:css
 ```
 
-The husky `pre-commit` hook runs lint-staged and blocks the commit on any lint failure. The `commit-msg` hook runs commitlint with `@commitlint/config-conventional`, as newspack-workspace does. CI lints and runs the unit tests on every pull request.
+The husky `pre-commit` hook runs lint-staged and blocks the commit on any lint failure. The `commit-msg` hook runs commitlint. CI lints and runs the unit tests on every pull request.
 
 ## Pull requests
 

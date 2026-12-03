@@ -94,9 +94,9 @@ final class Provisioner {
 			}
 
 			if ( $existing ) {
-				$user_id    = (int) $existing->get_customer_id();
-				$matched_by = 'subscription';
+				$user_id = (int) $existing->get_customer_id();
 				Store::map_customer( $account, $customer_id, $user_id );
+				$matched_by = Store::get_matched_by( $account, $customer_id );
 			} else {
 				$details = [];
 				if ( $session ) {
@@ -111,20 +111,14 @@ final class Provisioner {
 					throw $e->with_context( $context );
 				}
 				$user_id    = $match['user_id'];
-				$matched_by = $match['matched_by'];
+				$matched_by = 'mapping' === $match['matched_by'] ? Store::get_matched_by( $account, $customer_id ) : $match['matched_by'];
 			}
 			$context['user_id'] = $user_id;
 
 			if ( $session ) {
 				$shipping = $session['collected_information']['shipping_details'] ?? ( $session['shipping_details'] ?? null );
 				if ( $shipping ) {
-					// A checkout email is not proof of identity: an address already on file for a
-					// matched account is kept, and the difference goes to Ja as a conflict.
-					if ( 'email' === $matched_by && Accounts::has_shipping_address( $user_id ) ) {
-						Store::log_conflict( $context + [ 'detail' => 'Checkout matched an existing reader by email. Their shipping address on file was kept; the checkout address was not copied.' ] );
-					} else {
-						Accounts::copy_shipping( $user_id, $shipping );
-					}
+					Accounts::maybe_copy_shipping( $user_id, $shipping, $matched_by, $context );
 				}
 			}
 
@@ -175,7 +169,16 @@ final class Provisioner {
 			return 'no_change';
 		}
 		if ( ! empty( $customer['shipping'] ) ) {
-			Accounts::copy_shipping( $user_id, $customer['shipping'] );
+			Accounts::maybe_copy_shipping(
+				$user_id,
+				$customer['shipping'],
+				Store::get_matched_by( $account, $customer['id'] ),
+				[
+					'source'      => $source,
+					'customer_id' => $customer['id'],
+					'user_id'     => $user_id,
+				]
+			);
 		}
 		Accounts::check_email( $user_id, $customer );
 		Store::log(

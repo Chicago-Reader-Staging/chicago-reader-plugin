@@ -114,7 +114,8 @@ final class Worker {
 					'detail' => $e->getMessage(),
 				] + $e->get_context()
 			);
-			self::send_alert( 'Member access conflict', $e->getMessage() . "\nEvent: " . $event_id );
+			/* translators: 1: conflict, 2: Stripe event ID. */
+			self::send_alert( __( 'Member access conflict', 'chicago-reader' ), sprintf( __( '%1$s Event: %2$s', 'chicago-reader' ), $e->getMessage(), $event_id ) );
 		} catch ( \Throwable $e ) {
 			$attempts = (int) $row['attempts'];
 			$message  = self::get_safe_message( $e );
@@ -127,7 +128,8 @@ final class Worker {
 						'detail' => $message,
 					]
 				);
-				self::send_alert( 'Member access event failed', sprintf( "Event %s failed %d times.\n%s", $event_id, $attempts, $message ) );
+				/* translators: 1: Stripe event ID, 2: number of attempts, 3: error. */
+				self::send_alert( __( 'Member access event failed', 'chicago-reader' ), sprintf( __( 'Event %1$s failed %2$d times. %3$s', 'chicago-reader' ), $event_id, $attempts, $message ) );
 				return;
 			}
 			Store::finish_event( $event_id, Store::STATE_FAILED, $message );

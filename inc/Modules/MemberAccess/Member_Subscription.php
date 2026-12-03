@@ -178,12 +178,18 @@ final class Member_Subscription {
 	 */
 	public static function apply_status( \WC_Subscription $subscription, string $target ): bool {
 		$status = $subscription->get_status();
-		if ( Status_Map::ACTIVE === $target && in_array( $status, [ 'on-hold', 'pending' ], true ) ) {
+		if ( Status_Map::ACTIVE === $target && in_array( $status, [ 'on-hold', 'pending', 'pending-cancel' ], true ) ) {
 			$subscription->update_status( 'active' );
 			return true;
 		}
-		if ( Status_Map::ON_HOLD === $target && in_array( $status, [ 'active', 'pending-cancel' ], true ) ) {
+		if ( Status_Map::ON_HOLD === $target && 'active' === $status ) {
 			$subscription->update_status( 'on-hold' );
+			return true;
+		}
+		if ( Status_Map::ON_HOLD === $target && 'pending-cancel' === $status ) {
+			// WooCommerce Subscriptions cannot put a pending-cancel subscription on hold. It was
+			// already ending, and Stripe stopped collecting, so access ends now.
+			$subscription->update_status( 'cancelled' );
 			return true;
 		}
 		if ( Status_Map::CANCELLED === $target && ! in_array( $status, [ 'cancelled', 'expired' ], true ) ) {

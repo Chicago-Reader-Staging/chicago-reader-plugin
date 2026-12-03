@@ -25,6 +25,11 @@ defined( 'ABSPATH' ) || exit;
  */
 final class Accounts {
 	/**
+	 * User meta set when this module wrote the user's shipping address.
+	 */
+	const SHIPPING_SOURCE_META = '_chicago_reader_shipping_from_stripe';
+
+	/**
 	 * Registration method recorded on readers this module creates.
 	 */
 	const REGISTRATION_METHOD = 'chicago-reader-member-access';
@@ -52,7 +57,7 @@ final class Accounts {
 				// The user was deleted: drop the mapping and look the Customer up again.
 				Store::unmap_customer( $account, $customer_id );
 			} elseif ( ! Reader_Activation::is_user_reader( $mapped ) ) {
-				throw new Conflict_Exception( sprintf( 'The Stripe Customer is mapped to user %d, which is no longer a reader.', $user_id ), $context + [ 'user_id' => $user_id ] );
+				throw new Conflict_Exception( /* translators: %d: user ID. */ sprintf( __( 'The Stripe Customer is mapped to user %d, which is no longer a reader.', 'chicago-reader' ), $user_id ), $context + [ 'user_id' => $user_id ] );
 			} else {
 				return [
 					'user_id'    => $user_id,
@@ -70,9 +75,9 @@ final class Accounts {
 		$user = get_user_by( 'email', $email );
 		if ( $user ) {
 			if ( ! Reader_Activation::is_user_reader( $user ) ) {
-				throw new Conflict_Exception( sprintf( 'The checkout email belongs to user %d, which is not a reader.', $user->ID ), $context + [ 'user_id' => (int) $user->ID ] );
+				throw new Conflict_Exception( /* translators: %d: user ID. */ sprintf( __( 'The checkout email belongs to user %d, which is not a reader.', 'chicago-reader' ), $user->ID ), $context + [ 'user_id' => (int) $user->ID ] );
 			}
-			Store::map_customer( $account, $customer_id, $user->ID );
+			Store::map_customer( $account, $customer_id, $user->ID, 'email' );
 			return [
 				'user_id'    => (int) $user->ID,
 				'matched_by' => 'email',
@@ -97,7 +102,7 @@ final class Accounts {
 			]
 		);
 
-		Store::map_customer( $account, $customer_id, $user_id );
+		Store::map_customer( $account, $customer_id, $user_id, 'created' );
 		Store::log(
 			'account_created',
 			[
@@ -148,7 +153,40 @@ final class Accounts {
 		$customer->set_shipping_state( (string) ( $address['state'] ?? '' ) );
 		$customer->set_shipping_postcode( (string) ( $address['postal_code'] ?? '' ) );
 		$customer->set_shipping_country( (string) ( $address['country'] ?? '' ) );
+		$customer->update_meta_data( self::SHIPPING_SOURCE_META, '1' );
 		$customer->save();
+	}
+
+	/**
+	 * Whether a Stripe shipping address may replace the user's address on file.
+	 *
+	 * A checkout email is not proof of identity, so an address the reader entered themselves
+	 * is replaced only for an account this module created. An empty address, or one this module
+	 * wrote earlier, can always be replaced.
+	 *
+	 * @param int    $user_id    User ID.
+	 * @param string $matched_by How the Stripe Customer's user was found: created or email.
+	 *
+	 * @return bool
+	 */
+	public static function may_copy_shipping( int $user_id, string $matched_by ): bool {
+		return 'created' === $matched_by || ! self::has_shipping_address( $user_id ) || '1' === get_user_meta( $user_id, self::SHIPPING_SOURCE_META, true );
+	}
+
+	/**
+	 * Copy a Stripe shipping address when may_copy_shipping() allows it, otherwise log a conflict.
+	 *
+	 * @param int    $user_id    User ID.
+	 * @param array  $shipping   Stripe shipping details.
+	 * @param string $matched_by How the Stripe Customer's user was found.
+	 * @param array  $context    Log context.
+	 */
+	public static function maybe_copy_shipping( int $user_id, array $shipping, string $matched_by, array $context ): void {
+		if ( self::may_copy_shipping( $user_id, $matched_by ) ) {
+			self::copy_shipping( $user_id, $shipping );
+			return;
+		}
+		Store::log_conflict( $context + [ 'detail' => __( 'The reader was matched by email and has their own shipping address on file. It was kept; the Stripe address was not copied.', 'chicago-reader' ) ] );
 	}
 
 	/**
@@ -176,7 +214,7 @@ final class Accounts {
 				[
 					'customer_id' => $customer['id'],
 					'user_id'     => $user_id,
-					'detail'      => 'The Stripe Customer email differs from the login email. The login email is unchanged.',
+					'detail'      => __( 'The Stripe Customer email differs from the login email. The login email is unchanged.', 'chicago-reader' ),
 				]
 			);
 		}

@@ -15,7 +15,7 @@ defined( 'ABSPATH' ) || exit;
  * The Stripe key and webhook signing secrets are stored unencrypted in wp_options, like every
  * Newspack integration credential, so exposure control is all egress: no secret is ever
  * returned to the settings form, a REST response, a log line or an error message. The form
- * shows only the last four characters, and a blank secret field keeps the saved value.
+ * shows only whether a secret is saved, and a blank secret field keeps the saved value.
  *
  * Settings left at their defaults are the values still to be decided; the module does nothing
  * with Stripe until is_ready() is true.
@@ -90,7 +90,7 @@ final class Settings {
 	 * @return bool
 	 */
 	public static function is_ready(): bool {
-		return self::get( 'stripe_key' ) && self::get_webhook_secrets() && self::get( 'approved_prices' ) && self::get( 'member_product_id' ) && self::get( 'stripe_account' );
+		return self::get( 'stripe_key' ) && self::get_webhook_secrets() && self::get( 'approved_prices' ) && self::get( 'member_product_id' ) && self::get( 'stripe_account' ) && (int) self::get( 'max_attempts' ) >= 1;
 	}
 
 	/**
@@ -133,18 +133,13 @@ final class Settings {
 	}
 
 	/**
-	 * What the settings form shows for a saved secret: never the value itself.
+	 * What the settings form shows for a secret: whether one is saved, never any of its characters.
 	 *
 	 * @param string $field Secret field.
 	 *
 	 * @return string
 	 */
 	public static function get_masked( string $field ): string {
-		$value = (string) self::get( $field );
-		if ( '' === $value ) {
-			return '';
-		}
-		/* translators: %s: last four characters of a saved secret. */
-		return sprintf( __( 'Saved (ending %s)', 'chicago-reader' ), substr( $value, -4 ) );
+		return '' === (string) self::get( $field ) ? __( 'Not set', 'chicago-reader' ) : __( 'Saved', 'chicago-reader' );
 	}
 }

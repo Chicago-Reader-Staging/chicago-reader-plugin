@@ -92,9 +92,8 @@ final class Reconciler {
 		];
 		if ( ! Settings::is_ready() ) {
 			$summary['failures'] = 1;
-			$summary['error']    = 'Not configured.';
-			update_option( self::STATUS_OPTION, $summary, false );
-			return $summary;
+			$summary['error']    = __( 'Member Access is not configured.', 'chicago-reader' );
+			return self::finish( $summary );
 		}
 
 		foreach ( Store::get_unfinished_event_ids() as $event_id ) {
@@ -106,7 +105,7 @@ final class Reconciler {
 			self::check_prices( $approved_prices );
 		} catch ( \Throwable $e ) {
 			$summary['failures'] = 1;
-			$summary['error']    = 'The Stripe key, account or mode does not match the approved Prices. Nothing was changed.';
+			$summary['error']    = __( 'The Stripe key, account or mode does not match the approved Prices. Nothing was changed.', 'chicago-reader' );
 			self::log_failure( '', $e );
 			return self::finish( $summary );
 		}
@@ -170,7 +169,7 @@ final class Reconciler {
 		} else {
 			$previous                = get_option( self::STATUS_OPTION, [] );
 			$summary['last_success'] = $previous['last_success'] ?? '';
-			Worker::send_alert( 'Member access reconciliation had failures', wp_json_encode( $summary ) );
+			Worker::send_alert( __( 'Member access reconciliation had failures', 'chicago-reader' ), wp_json_encode( $summary ) );
 		}
 		update_option( self::STATUS_OPTION, $summary, false );
 		Store::prune();

@@ -14,7 +14,7 @@ defined( 'ABSPATH' ) || exit;
  *
  * Every form posts back to the page with a nonce and is handled on admin_init for
  * administrators only (manage_options). Saved secrets are never printed: the form shows the
- * last four characters as a placeholder, and a blank field keeps the saved value.
+ * whether it is saved as a placeholder, and a blank field keeps the saved value.
  */
 final class Admin_Page {
 	/**
@@ -67,8 +67,8 @@ final class Admin_Page {
 			$done = 'reconciled';
 		} elseif ( 'retry' === $action && ! empty( $_POST['event_id'] ) ) {
 			$event_id = sanitize_text_field( wp_unslash( $_POST['event_id'] ) );
-			Store::finish_event( $event_id, Store::STATE_FAILED, 'Retried by an administrator.' );
-			Worker::enqueue( $event_id );
+			Store::reset_event( $event_id );
+			Worker::ensure_queued( $event_id );
 			$done = 'retried';
 		}
 
