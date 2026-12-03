@@ -82,8 +82,15 @@ final class Provisioner {
 		}
 
 		try {
-			// Look again under the lock: a job that held it may have just created the subscription.
-			$existing = Member_Subscription::find( $subscription_id );
+			// Read both again under the lock: a job that held it may have just created or cancelled
+			// the site subscription, and the Subscription read above, or listed by the
+			// reconciliation, may be minutes old.
+			$existing     = Member_Subscription::find( $subscription_id );
+			$subscription = Stripe_Api::get_subscription( $subscription_id );
+			$target       = Status_Map::site_status( $subscription );
+			if ( ! $existing && Status_Map::ACTIVE !== $target ) {
+				return 'no_change';
+			}
 
 			$customer = Stripe_Api::get_customer( $customer_id );
 			if ( ! empty( $customer['deleted'] ) ) {
@@ -96,7 +103,6 @@ final class Provisioner {
 			if ( $existing ) {
 				$user_id = (int) $existing->get_customer_id();
 				Store::map_customer( $account, $customer_id, $user_id );
-				$matched_by = Store::get_matched_by( $account, $customer_id );
 			} else {
 				$details = [];
 				if ( $session ) {
@@ -106,19 +112,22 @@ final class Provisioner {
 					];
 				}
 				try {
-					$match = Accounts::find_or_create( $account, $customer, $details );
+					$user_id = Accounts::find_or_create( $account, $customer, $details );
 				} catch ( Conflict_Exception $e ) {
 					throw $e->with_context( $context );
 				}
-				$user_id    = $match['user_id'];
-				$matched_by = 'mapping' === $match['matched_by'] ? Store::get_matched_by( $account, $customer_id ) : $match['matched_by'];
 			}
 			$context['user_id'] = $user_id;
 
+			// A checkout event can arrive before the Subscription is active, and the event that
+			// creates the site subscription then carries no session: read it from Stripe.
+			if ( ! $session && ! $existing ) {
+				$session = Stripe_Api::get_checkout_session_for_subscription( $subscription_id );
+			}
 			if ( $session ) {
 				$shipping = $session['collected_information']['shipping_details'] ?? ( $session['shipping_details'] ?? null );
 				if ( $shipping ) {
-					Accounts::maybe_copy_shipping( $user_id, $shipping, $matched_by, $context );
+					Accounts::maybe_copy_shipping( $user_id, $shipping, $context );
 				}
 			}
 
@@ -172,7 +181,6 @@ final class Provisioner {
 			Accounts::maybe_copy_shipping(
 				$user_id,
 				$customer['shipping'],
-				Store::get_matched_by( $account, $customer['id'] ),
 				[
 					'source'      => $source,
 					'customer_id' => $customer['id'],

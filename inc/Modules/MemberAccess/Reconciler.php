@@ -72,9 +72,9 @@ final class Reconciler {
 		$summary = self::run();
 		\WP_CLI::log( wp_json_encode( $summary ) );
 		if ( $summary['failures'] ) {
-			\WP_CLI::error( 'Reconciliation had failures.' );
+			\WP_CLI::error( __( 'Reconciliation had failures.', 'chicago-reader' ) );
 		}
-		\WP_CLI::success( 'Reconciled.' );
+		\WP_CLI::success( __( 'Reconciled.', 'chicago-reader' ) );
 	}
 
 	/**
@@ -84,11 +84,13 @@ final class Reconciler {
 	 */
 	public static function run(): array {
 		$summary = [
-			'started'   => gmdate( 'c' ),
-			'checked'   => 0,
-			'changed'   => 0,
-			'failures'  => 0,
-			'conflicts' => 0,
+			'started'      => gmdate( 'c' ),
+			'checked'      => 0,
+			'changed'      => 0,
+			'failures'     => 0,
+			'conflicts'    => 0,
+			// Linked site subscriptions from another Stripe account or mode, left alone.
+			'other_stripe' => 0,
 		];
 		if ( ! Settings::is_ready() ) {
 			$summary['failures'] = 1;
@@ -130,9 +132,16 @@ final class Reconciler {
 
 		foreach ( Member_Subscription::get_all_linked() as $site_subscription ) {
 			$subscription_id = (string) $site_subscription->get_meta( Member_Subscription::STRIPE_SUBSCRIPTION_META );
-			if ( $subscription_id && empty( $seen[ $subscription_id ] ) && ! in_array( $site_subscription->get_status(), [ 'cancelled', 'expired' ], true ) ) {
-				self::sync_one( $subscription_id, $summary, $site_subscription );
+			if ( ! $subscription_id || ! empty( $seen[ $subscription_id ] ) || in_array( $site_subscription->get_status(), [ 'cancelled', 'expired' ], true ) ) {
+				continue;
 			}
+			// Came from another Stripe account or mode: the saved key cannot read it, so it is
+			// left alone and counted, not reported as a failure.
+			if ( ! Member_Subscription::is_from_current_stripe( $site_subscription ) ) {
+				++$summary['other_stripe'];
+				continue;
+			}
+			self::sync_one( $subscription_id, $summary, $site_subscription );
 		}
 
 		return self::finish( $summary );
@@ -150,7 +159,8 @@ final class Reconciler {
 		foreach ( $price_ids as $price_id ) {
 			$price = Stripe_Api::get_price( $price_id );
 			if ( (bool) ( $price['livemode'] ?? false ) !== $live ) {
-				throw new \RuntimeException( 'Price ' . $price_id . ' is not in the configured mode.' );
+				/* translators: %s: Stripe Price ID. */
+				throw new \RuntimeException( esc_html( sprintf( __( 'Price %s is not in the configured mode.', 'chicago-reader' ), $price_id ) ) );
 			}
 		}
 	}

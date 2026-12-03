@@ -180,7 +180,8 @@ final class Store {
 				return;
 			}
 		}
-		update_option( self::TABLE_VERSION_OPTION, self::TABLE_VERSION, false );
+		// Autoloaded: maybe_create_tables() reads it on every request.
+		update_option( self::TABLE_VERSION_OPTION, self::TABLE_VERSION, true );
 	}
 
 	/**
@@ -381,20 +382,6 @@ final class Store {
 	}
 
 	/**
-	 * How a Stripe Customer's user was found: created, email, or empty when unknown.
-	 *
-	 * @param string $account     Stripe account ID.
-	 * @param string $customer_id Stripe Customer ID.
-	 *
-	 * @return string
-	 */
-	public static function get_matched_by( string $account, string $customer_id ): string {
-		global $wpdb;
-		$table = self::get_table_name( 'customers' );
-		return (string) $wpdb->get_var( $wpdb->prepare( "SELECT matched_by FROM {$table} WHERE stripe_account = %s AND customer_id = %s", $account, $customer_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-	}
-
-	/**
 	 * Map a Stripe Customer to a user. An existing row for the Customer is kept as it is.
 	 *
 	 * @param string $account     Stripe account ID.
@@ -430,14 +417,18 @@ final class Store {
 	 * reconciliation, adds no row, so new conflicts stay at the top of the Conflicts table.
 	 *
 	 * @param array $context source, customer_id, subscription_id, user_id, detail.
+	 *
+	 * @return bool Whether the conflict was new.
 	 */
-	public static function log_conflict( array $context ): void {
+	public static function log_conflict( array $context ): bool {
 		global $wpdb;
 		$table  = self::get_table_name( 'log' );
 		$exists = $wpdb->get_var( $wpdb->prepare( "SELECT id FROM {$table} WHERE outcome = 'conflict' AND customer_id = %s AND subscription_id = %s AND user_id = %d AND detail = %s LIMIT 1", (string) ( $context['customer_id'] ?? '' ), (string) ( $context['subscription_id'] ?? '' ), (int) ( $context['user_id'] ?? 0 ), substr( (string) ( $context['detail'] ?? '' ), 0, 2000 ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		if ( ! $exists ) {
-			self::log( 'conflict', $context );
+		if ( $exists ) {
+			return false;
 		}
+		self::log( 'conflict', $context );
+		return true;
 	}
 
 	/**

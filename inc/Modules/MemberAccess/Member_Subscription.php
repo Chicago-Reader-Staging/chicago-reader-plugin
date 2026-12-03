@@ -105,7 +105,7 @@ final class Member_Subscription {
 	public static function create( int $user_id, string $stripe_subscription_id, int $start ): \WC_Subscription {
 		$product = wc_get_product( (int) Settings::get( 'member_product_id' ) );
 		if ( ! $product || 'publish' !== $product->get_status() ) {
-			throw new \RuntimeException( 'The member product is missing or not published.' );
+			throw new \RuntimeException( esc_html__( 'The member product is missing or not published.', 'chicago-reader' ) );
 		}
 		$period   = $product->get_meta( '_subscription_period' ) ? $product->get_meta( '_subscription_period' ) : 'month';
 		$interval = (int) $product->get_meta( '_subscription_period_interval' ) ? (int) $product->get_meta( '_subscription_period_interval' ) : 1;
@@ -123,7 +123,8 @@ final class Member_Subscription {
 			]
 		);
 		if ( is_wp_error( $subscription ) ) {
-			throw new \RuntimeException( 'wcs_create_subscription() failed: ' . $subscription->get_error_message() );
+			/* translators: %s: error message. */
+			throw new \RuntimeException( esc_html( sprintf( __( 'WooCommerce Subscriptions could not create the subscription: %s', 'chicago-reader' ), $subscription->get_error_message() ) ) );
 		}
 
 		try {
@@ -144,7 +145,8 @@ final class Member_Subscription {
 		} catch ( \Throwable $e ) {
 			// A pending subscription grants no access, and deleting it lets the retry start clean.
 			$subscription->delete( true );
-			throw new \RuntimeException( 'Creating the member subscription failed: ' . $e->getMessage() );
+			/* translators: %s: error message. */
+			throw new \RuntimeException( esc_html( sprintf( __( 'Creating the member subscription failed: %s', 'chicago-reader' ), $e->getMessage() ) ) );
 		}
 		return $subscription;
 	}

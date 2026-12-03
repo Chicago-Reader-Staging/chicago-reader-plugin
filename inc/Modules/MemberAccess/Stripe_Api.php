@@ -33,7 +33,7 @@ final class Stripe_Api {
 	private static function get_client(): \Stripe\StripeClient {
 		$key = (string) Settings::get( 'stripe_key' );
 		if ( '' === $key ) {
-			throw new \RuntimeException( 'No Stripe key saved.' );
+			throw new \RuntimeException( esc_html__( 'No Stripe key is saved.', 'chicago-reader' ) );
 		}
 		return new \Stripe\StripeClient(
 			[
@@ -99,6 +99,23 @@ final class Stripe_Api {
 	 */
 	public static function get_checkout_session( string $session_id ): array {
 		return self::get_client()->checkout->sessions->retrieve( $session_id )->toArray();
+	}
+
+	/**
+	 * The Checkout Session that created a Subscription, if there is one.
+	 *
+	 * @param string $subscription_id Subscription ID.
+	 *
+	 * @return array|null
+	 */
+	public static function get_checkout_session_for_subscription( string $subscription_id ): ?array {
+		$sessions = self::get_client()->checkout->sessions->all(
+			[
+				'subscription' => $subscription_id,
+				'limit'        => 1,
+			]
+		);
+		return empty( $sessions->data ) ? null : $sessions->data[0]->toArray();
 	}
 
 	/**

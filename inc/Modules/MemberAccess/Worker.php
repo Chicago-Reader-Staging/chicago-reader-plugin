@@ -108,14 +108,16 @@ final class Worker {
 			self::enqueue( $event_id, self::LOCK_RETRY_DELAY );
 		} catch ( Conflict_Exception $e ) {
 			Store::finish_event( $event_id, Store::STATE_SUCCEEDED, $e->getMessage() );
-			Store::log_conflict(
+			$is_new = Store::log_conflict(
 				[
 					'source' => $event_id,
 					'detail' => $e->getMessage(),
 				] + $e->get_context()
 			);
-			/* translators: 1: conflict, 2: Stripe event ID. */
-			self::send_alert( __( 'Member access conflict', 'chicago-reader' ), sprintf( __( '%1$s Event: %2$s', 'chicago-reader' ), $e->getMessage(), $event_id ) );
+			if ( $is_new ) {
+				/* translators: 1: conflict, 2: Stripe event ID. */
+				self::send_alert( __( 'Member access conflict', 'chicago-reader' ), sprintf( __( '%1$s Event: %2$s', 'chicago-reader' ), $e->getMessage(), $event_id ) );
+			}
 		} catch ( \Throwable $e ) {
 			$attempts = (int) $row['attempts'];
 			$message  = self::get_safe_message( $e );

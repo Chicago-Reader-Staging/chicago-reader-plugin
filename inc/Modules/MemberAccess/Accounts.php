@@ -25,9 +25,16 @@ defined( 'ABSPATH' ) || exit;
  */
 final class Accounts {
 	/**
-	 * User meta set when this module wrote the user's shipping address.
+	 * User meta holding a hash of the shipping address this module last wrote. While the
+	 * address on file still matches it, the address is the module's to replace; once the reader
+	 * edits it in My Account, it no longer matches and is theirs.
 	 */
-	const SHIPPING_SOURCE_META = '_chicago_reader_shipping_from_stripe';
+	const SHIPPING_HASH_META = '_chicago_reader_stripe_shipping_hash';
+
+	/**
+	 * User meta keys of the WooCommerce shipping address.
+	 */
+	const SHIPPING_FIELDS = [ 'shipping_first_name', 'shipping_last_name', 'shipping_address_1', 'shipping_address_2', 'shipping_city', 'shipping_state', 'shipping_postcode', 'shipping_country' ];
 
 	/**
 	 * Registration method recorded on readers this module creates.
@@ -41,12 +48,12 @@ final class Accounts {
 	 * @param array  $customer Stripe Customer.
 	 * @param array  $details  Email and name from the Checkout Session, when there is one.
 	 *
-	 * @return array user_id, and matched_by: mapping, email or created.
+	 * @return int User ID.
 	 *
 	 * @throws Conflict_Exception When the email belongs to an account that is not a reader.
 	 * @throws \RuntimeException  When the account cannot be created.
 	 */
-	public static function find_or_create( string $account, array $customer, array $details = [] ): array {
+	public static function find_or_create( string $account, array $customer, array $details = [] ): int {
 		$customer_id = $customer['id'];
 		$context     = [ 'customer_id' => $customer_id ];
 
@@ -59,17 +66,14 @@ final class Accounts {
 			} elseif ( ! Reader_Activation::is_user_reader( $mapped ) ) {
 				throw new Conflict_Exception( /* translators: %d: user ID. */ sprintf( __( 'The Stripe Customer is mapped to user %d, which is no longer a reader.', 'chicago-reader' ), $user_id ), $context + [ 'user_id' => $user_id ] );
 			} else {
-				return [
-					'user_id'    => $user_id,
-					'matched_by' => 'mapping',
-				];
+				return $user_id;
 			}
 		}
 
 		// An empty value from the Checkout Session falls back to the Stripe Customer.
 		$email = sanitize_email( (string) ( empty( $details['email'] ) ? ( $customer['email'] ?? '' ) : $details['email'] ) );
 		if ( ! is_email( $email ) ) {
-			throw new \RuntimeException( 'The Stripe Customer has no valid email.' );
+			throw new \RuntimeException( esc_html__( 'The Stripe Customer has no valid email.', 'chicago-reader' ) );
 		}
 
 		$user = get_user_by( 'email', $email );
@@ -78,10 +82,7 @@ final class Accounts {
 				throw new Conflict_Exception( /* translators: %d: user ID. */ sprintf( __( 'The checkout email belongs to user %d, which is not a reader.', 'chicago-reader' ), $user->ID ), $context + [ 'user_id' => (int) $user->ID ] );
 			}
 			Store::map_customer( $account, $customer_id, $user->ID, 'email' );
-			return [
-				'user_id'    => (int) $user->ID,
-				'matched_by' => 'email',
-			];
+			return (int) $user->ID;
 		}
 
 		// Only after the lookup found nothing: for an existing email, register_reader() sends a
@@ -89,7 +90,7 @@ final class Accounts {
 		$name    = trim( (string) ( empty( $details['name'] ) ? ( $customer['name'] ?? '' ) : $details['name'] ) );
 		$created = Reader_Activation::register_reader( $email, $name, false, [ 'registration_method' => self::REGISTRATION_METHOD ] );
 		if ( ! $created || is_wp_error( $created ) ) {
-			throw new \RuntimeException( 'register_reader() did not create an account.' );
+			throw new \RuntimeException( esc_html__( 'Newspack did not create the reader account.', 'chicago-reader' ) );
 		}
 		$user_id = is_object( $created ) ? (int) $created->ID : (int) $created;
 
@@ -110,10 +111,7 @@ final class Accounts {
 				'user_id'     => $user_id,
 			]
 		);
-		return [
-			'user_id'    => $user_id,
-			'matched_by' => 'created',
-		];
+		return $user_id;
 	}
 
 	/**
@@ -153,40 +151,57 @@ final class Accounts {
 		$customer->set_shipping_state( (string) ( $address['state'] ?? '' ) );
 		$customer->set_shipping_postcode( (string) ( $address['postal_code'] ?? '' ) );
 		$customer->set_shipping_country( (string) ( $address['country'] ?? '' ) );
-		$customer->update_meta_data( self::SHIPPING_SOURCE_META, '1' );
 		$customer->save();
+		update_user_meta( $user_id, self::SHIPPING_HASH_META, self::get_shipping_hash( $user_id ) );
 	}
 
 	/**
 	 * Whether a Stripe shipping address may replace the user's address on file.
 	 *
-	 * A checkout email is not proof of identity, so an address the reader entered themselves
-	 * is replaced only for an account this module created. An empty address, or one this module
-	 * wrote earlier, can always be replaced.
+	 * A checkout email is not proof of identity, and a reader may edit their address in My
+	 * Account, so an address the reader entered themselves is never replaced. An empty address,
+	 * or one this module wrote and the reader has not edited since, is replaced.
 	 *
-	 * @param int    $user_id    User ID.
-	 * @param string $matched_by How the Stripe Customer's user was found: created or email.
+	 * @param int $user_id User ID.
 	 *
 	 * @return bool
 	 */
-	public static function may_copy_shipping( int $user_id, string $matched_by ): bool {
-		return 'created' === $matched_by || ! self::has_shipping_address( $user_id ) || '1' === get_user_meta( $user_id, self::SHIPPING_SOURCE_META, true );
+	public static function may_copy_shipping( int $user_id ): bool {
+		if ( ! self::has_shipping_address( $user_id ) ) {
+			return true;
+		}
+		$written = (string) get_user_meta( $user_id, self::SHIPPING_HASH_META, true );
+		return '' !== $written && hash_equals( $written, self::get_shipping_hash( $user_id ) );
+	}
+
+	/**
+	 * Hash of the user's shipping address on file.
+	 *
+	 * @param int $user_id User ID.
+	 *
+	 * @return string
+	 */
+	public static function get_shipping_hash( int $user_id ): string {
+		$values = [];
+		foreach ( self::SHIPPING_FIELDS as $field ) {
+			$values[] = (string) get_user_meta( $user_id, $field, true );
+		}
+		return md5( implode( "\n", $values ) );
 	}
 
 	/**
 	 * Copy a Stripe shipping address when may_copy_shipping() allows it, otherwise log a conflict.
 	 *
-	 * @param int    $user_id    User ID.
-	 * @param array  $shipping   Stripe shipping details.
-	 * @param string $matched_by How the Stripe Customer's user was found.
-	 * @param array  $context    Log context.
+	 * @param int   $user_id  User ID.
+	 * @param array $shipping Stripe shipping details.
+	 * @param array $context  Log context.
 	 */
-	public static function maybe_copy_shipping( int $user_id, array $shipping, string $matched_by, array $context ): void {
-		if ( self::may_copy_shipping( $user_id, $matched_by ) ) {
+	public static function maybe_copy_shipping( int $user_id, array $shipping, array $context ): void {
+		if ( self::may_copy_shipping( $user_id ) ) {
 			self::copy_shipping( $user_id, $shipping );
 			return;
 		}
-		Store::log_conflict( $context + [ 'detail' => __( 'The reader was matched by email and has their own shipping address on file. It was kept; the Stripe address was not copied.', 'chicago-reader' ) ] );
+		Store::log_conflict( $context + [ 'detail' => __( 'The reader has their own shipping address on file. It was kept; the Stripe address was not copied.', 'chicago-reader' ) ] );
 	}
 
 	/**

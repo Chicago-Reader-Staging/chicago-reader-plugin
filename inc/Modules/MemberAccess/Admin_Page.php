@@ -13,8 +13,8 @@ defined( 'ABSPATH' ) || exit;
  * Settings > Member Access: reconciliation status, failed events, conflicts and settings.
  *
  * Every form posts back to the page with a nonce and is handled on admin_init for
- * administrators only (manage_options). Saved secrets are never printed: the form shows the
- * whether it is saved as a placeholder, and a blank field keeps the saved value.
+ * administrators only (manage_options). Saved secrets are never printed: the form shows
+ * whether each one is saved, as a placeholder, and a blank field keeps the saved value.
  */
 final class Admin_Page {
 	/**
@@ -113,6 +113,7 @@ final class Admin_Page {
 					<tr><th><?php esc_html_e( 'Changed', 'chicago-reader' ); ?></th><td><?php echo (int) ( $status['changed'] ?? 0 ); ?></td></tr>
 					<tr><th><?php esc_html_e( 'Failures', 'chicago-reader' ); ?></th><td><?php echo (int) ( $status['failures'] ?? 0 ); ?></td></tr>
 					<tr><th><?php esc_html_e( 'Conflicts', 'chicago-reader' ); ?></th><td><?php echo (int) ( $status['conflicts'] ?? 0 ); ?></td></tr>
+					<tr><th><?php esc_html_e( 'Left alone: from another Stripe account or mode', 'chicago-reader' ); ?></th><td><?php echo (int) ( $status['other_stripe'] ?? 0 ); ?></td></tr>
 				</tbody>
 			</table>
 			<form method="post">
