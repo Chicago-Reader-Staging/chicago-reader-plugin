@@ -26,6 +26,88 @@ class Module_Loader {
 		add_action( 'admin_menu', [ __CLASS__, 'add_admin_menu' ] );
 		add_filter( 'allowed_options', [ __CLASS__, 'add_allowed_options' ] );
 		add_action( 'plugins_loaded', [ __CLASS__, 'load_modules' ] );
+		add_action( 'rest_api_init', [ __CLASS__, 'register_routes' ] );
+	}
+
+	/**
+	 * Register the modules route: the same switch as the Custom Modules page, for admins over REST
+	 * (an application password reaches REST but not the options.php form).
+	 *
+	 * @return void
+	 */
+	public static function register_routes() {
+		register_rest_route(
+			'chicago-reader/v1',
+			'/modules',
+			[
+				[
+					'methods'             => \WP_REST_Server::READABLE,
+					'callback'            => [ __CLASS__, 'api_get_modules' ],
+					'permission_callback' => [ __CLASS__, 'api_can_manage' ],
+				],
+				[
+					'methods'             => \WP_REST_Server::EDITABLE,
+					'callback'            => [ __CLASS__, 'api_set_modules' ],
+					'permission_callback' => [ __CLASS__, 'api_can_manage' ],
+					'args'                => [
+						'active' => [
+							'type'     => 'array',
+							'items'    => [ 'type' => 'string' ],
+							'required' => true,
+						],
+					],
+				],
+			]
+		);
+	}
+
+	/**
+	 * Only users who can open the Custom Modules page may use the route.
+	 *
+	 * @return bool
+	 */
+	public static function api_can_manage() {
+		return current_user_can( 'manage_options' );
+	}
+
+	/**
+	 * Every available module and whether it is active.
+	 *
+	 * @return \WP_REST_Response
+	 */
+	public static function api_get_modules() {
+		$active = get_option( self::MODULES_OPTION_NAME );
+		$active = is_array( $active ) ? $active : [];
+		$result = [];
+		foreach ( self::get_available_modules() as $module ) {
+			$result[] = [
+				'slug'   => $module['slug'],
+				'name'   => $module['name'],
+				'active' => in_array( $module['path'], $active, true ),
+			];
+		}
+		return rest_ensure_response( $result );
+	}
+
+	/**
+	 * Set the active modules by slug. The list replaces the current one, as the page's form does;
+	 * an unknown slug is refused and nothing is saved.
+	 *
+	 * @param \WP_REST_Request $request Request.
+	 *
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	public static function api_set_modules( \WP_REST_Request $request ) {
+		$available = self::get_available_modules();
+		$paths     = [];
+		foreach ( (array) $request->get_param( 'active' ) as $slug ) {
+			if ( ! isset( $available[ $slug ] ) ) {
+				return new \WP_Error( 'chicago_reader_unknown_module', esc_html__( 'Unknown module.', 'chicago-reader' ), [ 'status' => 400 ] );
+			}
+			$paths[] = $available[ $slug ]['path'];
+		}
+		update_option( self::MODULES_OPTION_NAME, $paths );
+		return self::api_get_modules();
 	}
 
 	/**
@@ -146,13 +228,30 @@ class Module_Loader {
 	 * @return void
 	 */
 	public static function load_modules() {
-		$active_modules = get_option( self::MODULES_OPTION_NAME, [] );
-		if ( ! empty( $active_modules ) ) {
-			foreach ( $active_modules as $module ) {
-				if ( file_exists( $module ) ) {
-					require_once $module;
-				}
+		$saved = get_option( self::MODULES_OPTION_NAME, [] );
+		if ( ! is_array( $saved ) || empty( $saved ) ) {
+			return;
+		}
+		// Load only modules that exist in inc/Modules now, matched by folder name so a change in
+		// the plugin's path on the server keeps them on. A saved module that was removed from the
+		// plugin is dropped from the option instead of being kept or loaded.
+		$saved_slugs = array_map(
+			function ( $path ) {
+				return basename( dirname( (string) $path ) );
+			},
+			$saved
+		);
+		$active      = [];
+		foreach ( self::get_available_modules() as $slug => $module ) {
+			if ( in_array( $slug, $saved_slugs, true ) ) {
+				$active[] = $module['path'];
 			}
+		}
+		if ( array_values( $saved ) !== $active ) {
+			update_option( self::MODULES_OPTION_NAME, $active );
+		}
+		foreach ( $active as $module ) {
+			require_once $module;
 		}
 	}
 }

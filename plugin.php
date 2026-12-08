@@ -41,4 +41,5 @@ if ( file_exists( __DIR__ . '/vendor/autoload.php' ) ) {
 
 // Initialize the plugin.
 
+Modules\StagingContentGates\Staging_Switch::maybe_define();
 Module_Loader::init();
