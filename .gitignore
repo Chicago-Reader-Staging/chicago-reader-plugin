@@ -3,4 +3,4 @@ vendor
 build
 .DS_Store
 .vscode
-composer.lock
+.phpunit.result.cache
