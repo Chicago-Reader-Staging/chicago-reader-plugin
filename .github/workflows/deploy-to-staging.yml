@@ -22,7 +22,7 @@ jobs:
         needs: [Linting]
         env:
           PLUGIN_DEST: /htdocs/wp-content/plugins/chicago-reader-plugin
-          PLUGIN_SOURCE: /htdocs/wp-content/uploads/chicago-reader-plugin__new
+          PLUGIN_SOURCE: /htdocs/wp-content/plugins/chicago-reader-plugin__new
           PLUGIN_BACKUP: /htdocs/wp-content/plugins/chicago-reader-plugin__bak
           SFTP_USERNAME: ${{ secrets[format('STAGING_SFTP_USER_{0}', matrix.site_name)] }}
           SFTP_PASSWORD: ${{ secrets[format('STAGING_SFTP_PASSWORD_{0}', matrix.site_name)] }}
@@ -52,7 +52,7 @@ jobs:
             - name: Setup PHP
               uses: shivammathur/setup-php@7c071dfe9dc99bdf297fa79cb49ea005b9fcadbc # 2.37.1
               with:
-                  php-version: '7.4'
+                  php-version: '8.3'
                   tools: composer:v2
 
             - name: Install Composer dependencies
@@ -66,12 +66,24 @@ jobs:
                 sudo apt-get update -qq
                 sudo apt-get install -y -qq lftp
 
+            - name: Trust only sftp.wp.com's known host keys
+              run: |
+                # Pinned from ssh-keyscan on 2026-12-08. If WordPress.com rotates its keys, the
+                # deploy stops here instead of connecting to a server it cannot verify.
+                mkdir -p ~/.ssh
+                cat >> ~/.ssh/known_hosts <<'KEYS'
+                sftp.wp.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBG9AQmQDAfKH2FGbmbKguxsyUlHZh2lZdVHq1GDrMJ+xXHZPi7Ng48Lgpg3a2ySaT/td/wvyCLuL63SBXTWBTPs=
+                sftp.wp.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEKFSysgfpefV2K8pKJH/CJnLagw9IztP/SYdg5kxlmr
+                sftp.wp.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDwfT/YEhOKO2Z0+XrjRqUS5Q2Ali6AlhOhZtzlIfMOvm03SypeDJH70tlUHasS+nm0SnZ01fOiEeAXa91ZhMihIYUT3nTGuiA2J3uVYsySCJefvhWc0kg1FbEus3V3cVmx4e3XctdkzLbOgPNngypZocbP+8yCpbx6Kb9lihmgTjgGn2QzbK1enRSzsN/CbjVhej9jwukbrWqdCrQsKAsoZ2p6YCtcKbHS+Yy4RwcO9PxZUBkeMXUrejms027bRcdVfwf55hWSD9xYEHpEHupkSL4ofWs3UKeRGz+jCCzl7Nu0S6VSwK4Zzll0auHI0Hwh8WKTJbSn1gxCdF93/rmP
+                KEYS
+
             - name: Ensure remote directory exists
               run: |
                 lftp -u "$SFTP_USERNAME,$SFTP_PASSWORD" sftp://sftp.wp.com -e "
-                  set sftp:connect-program 'ssh -o StrictHostKeyChecking=no'
+                  set sftp:connect-program 'ssh -o StrictHostKeyChecking=yes'
                   set cmd:interactive no
-                  cd /htdocs/wp-content/uploads
+                  cd /htdocs/wp-content/plugins
+                  rm -rf chicago-reader-plugin__new
                   mkdir -p chicago-reader-plugin__new
                   quit
                 "
@@ -86,17 +98,19 @@ jobs:
 
             - name: Atomic swap directories
               run: |
-                # Move existing plugin to backup (no-op on first deploy)
-                lftp -u "$SFTP_USERNAME,$SFTP_PASSWORD" sftp://sftp.wp.com -e "set sftp:connect-program 'ssh -o StrictHostKeyChecking=no'; set cmd:interactive no; mv $PLUGIN_DEST $PLUGIN_BACKUP; quit" || true
-                # Copy uploads dir to plugin dir via runner (mv often fails across remote dirs on SFTP)
+                # The new build was uploaded beside the live plugin, in the same plugins directory,
+                # so the swap is two renames in one session instead of a file-by-file copy. The live
+                # plugin is never half-written: during the copy the old swap left a partial plugin
+                # that WordPress loaded, which fatals the whole site.
+                lftp -u "$SFTP_USERNAME,$SFTP_PASSWORD" sftp://sftp.wp.com -e "set sftp:connect-program 'ssh -o StrictHostKeyChecking=yes'; set cmd:interactive no; rm -rf $PLUGIN_BACKUP; quit" || true
+                # Stop at the first failed rename, so the new build never lands inside the old one.
                 lftp -u "$SFTP_USERNAME,$SFTP_PASSWORD" sftp://sftp.wp.com -e "
-                  set sftp:connect-program 'ssh -o StrictHostKeyChecking=no'
+                  set sftp:connect-program 'ssh -o StrictHostKeyChecking=yes'
                   set cmd:interactive no
-                  lcd /tmp
-                  mirror $PLUGIN_SOURCE plugin-deploy
-                  mirror -R plugin-deploy $PLUGIN_DEST
-                  rm -rf $PLUGIN_SOURCE
+                  set cmd:fail-exit yes
+                  mv $PLUGIN_DEST $PLUGIN_BACKUP
+                  mv $PLUGIN_SOURCE $PLUGIN_DEST
                   quit
                 "
                 # Remove backup (ignore error)
-                lftp -u "$SFTP_USERNAME,$SFTP_PASSWORD" sftp://sftp.wp.com -e "set sftp:connect-program 'ssh -o StrictHostKeyChecking=no'; set cmd:interactive no; rm -rf $PLUGIN_BACKUP; quit" || true
+                lftp -u "$SFTP_USERNAME,$SFTP_PASSWORD" sftp://sftp.wp.com -e "set sftp:connect-program 'ssh -o StrictHostKeyChecking=yes'; set cmd:interactive no; rm -rf $PLUGIN_BACKUP; quit" || true
