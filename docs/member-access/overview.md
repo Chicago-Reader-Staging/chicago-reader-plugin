@@ -40,4 +40,4 @@ The payment of $100.00 a year stays in the print Stripe account. The website rec
 
 ## Status
 
-Built and tested on staging, the Stripe sandbox and the Salesforce sandbox. Nothing is live yet, and open launch blockers remain. The runbook, the test results and the blockers are in the private [salesforce-member-access](https://github.com/Chicago-Reader-Staging/salesforce-member-access) repository, under `docs/member-access`.
+Built and tested on staging, the Stripe sandbox and the Salesforce sandbox. Nothing is live yet, and open launch blockers remain. The runbook, the test results and the blockers are in the [salesforce-member-access](https://github.com/Chicago-Reader-Staging/salesforce-member-access) repository, under `docs/member-access`.
