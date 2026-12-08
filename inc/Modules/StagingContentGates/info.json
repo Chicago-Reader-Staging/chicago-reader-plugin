@@ -1,0 +1,4 @@
+{
+	"name": "Staging Access Control",
+	"description": "On a .newspackstaging.com host only, turns on Newspack Access Control (NEWSPACK_CONTENT_GATES) so gates can be built and tested. Does nothing on any other host."
+}
