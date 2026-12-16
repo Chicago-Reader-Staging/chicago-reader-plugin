@@ -1,0 +1,4 @@
+{
+	"name": "Member Access",
+	"description": "Gives print subscribers from the print Stripe account member access through a $0 Complimentary subscription. Stripe decides access; the site follows it."
+}
