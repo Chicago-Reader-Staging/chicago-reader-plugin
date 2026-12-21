@@ -1,0 +1,4 @@
+# shellcheck shell=sh
+# Conventional commits, as in newspack-workspace: `<type>(<scope>): <subject>`.
+# commitlint reads the rules from package.json ("commitlint" key).
+./node_modules/.bin/commitlint --edit "$1"
