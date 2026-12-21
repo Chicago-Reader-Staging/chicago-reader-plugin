@@ -17,12 +17,12 @@ jobs:
         uses: ./.github/workflows/linting.yml
 
     Deploy:
-        name: FTP-Deploy-Action
+        name: Build and deploy plugin
         runs-on: ubuntu-latest
         needs: [Linting]
         env:
           PLUGIN_DEST: /htdocs/wp-content/plugins/chicago-reader-plugin
-          PLUGIN_SOURCE: /htdocs/wp-content/uploads/chicago-reader-plugin__new
+          PLUGIN_SOURCE: /htdocs/wp-content/plugins/chicago-reader-plugin__new
           PLUGIN_BACKUP: /htdocs/wp-content/plugins/chicago-reader-plugin__bak
           SFTP_USERNAME: ${{ secrets[format('PROD_SFTP_USER_{0}', matrix.site_name)] }}
           SFTP_PASSWORD: ${{ secrets[format('PROD_SFTP_PASSWORD_{0}', matrix.site_name)] }}
@@ -52,7 +52,7 @@ jobs:
             - name: Setup PHP
               uses: shivammathur/setup-php@7c071dfe9dc99bdf297fa79cb49ea005b9fcadbc # 2.37.1
               with:
-                  php-version: '7.4'
+                  php-version: '8.3'
                   tools: composer:v2
 
             - name: Install Composer dependencies
@@ -66,37 +66,69 @@ jobs:
                 sudo apt-get update -qq
                 sudo apt-get install -y -qq lftp
 
+            - name: Trust only sftp.wp.com's verified host key
+              run: |
+                # WordPress.com confirmed this ED25519 fingerprint on 2026-12-08:
+                # SHA256:9F8knmxHsFLLSu12HuHGojvBoRdEEF8Ceo6eHhFyQ50
+                mkdir -p ~/.ssh
+                cat >> ~/.ssh/known_hosts <<'KEYS'
+                sftp.wp.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEKFSysgfpefV2K8pKJH/CJnLagw9IztP/SYdg5kxlmr
+                KEYS
+
             - name: Ensure remote directory exists
               run: |
                 lftp -u "$SFTP_USERNAME,$SFTP_PASSWORD" sftp://sftp.wp.com -e "
-                  set sftp:connect-program 'ssh -o StrictHostKeyChecking=no'
+                  set sftp:connect-program 'ssh -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519'
                   set cmd:interactive no
-                  cd /htdocs/wp-content/uploads
+                  set cmd:fail-exit yes
+                  cd /htdocs/wp-content/plugins
+                  rm -rf chicago-reader-plugin__new
                   mkdir -p chicago-reader-plugin__new
                   quit
                 "
 
-            - name: FTP-Deploy-Action to a new folder ${{ matrix.site_name }}
-              uses: Automattic/FTP-Deploy-Action@3.1.2
-              with:
-                  ftp-server: sftp://sftp.wp.com${{ env.PLUGIN_SOURCE }}
-                  ftp-username: ${{ secrets[format('PROD_SFTP_USER_{0}', matrix.site_name)] }}
-                  ftp-password: ${{ secrets[format('PROD_SFTP_PASSWORD_{0}', matrix.site_name)] }}
-                  git-ftp-args: --insecure
+            - name: Upload the new build ${{ matrix.site_name }}
+              run: |
+                lftp -u "$SFTP_USERNAME,$SFTP_PASSWORD" sftp://sftp.wp.com -e "
+                  set sftp:connect-program 'ssh -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519'
+                  set cmd:interactive no
+                  set cmd:fail-exit yes
+                  mirror --reverse --delete --verbose \
+                    --exclude-glob .git --exclude-glob '.git/**' \
+                    --exclude-glob .github --exclude-glob '.github/**' \
+                    --exclude-glob .husky --exclude-glob '.husky/**' \
+                    --exclude-glob node_modules --exclude-glob 'node_modules/**' \
+                    --exclude-glob .gitignore --exclude-glob '*/.gitignore' \
+                    --exclude-glob '*/.gitkeep' --exclude-glob .git-ftp-ignore \
+                    --exclude-glob .git-ftp-include --exclude-glob .gitlab-ci.yml \
+                    --exclude-glob .editorconfig --exclude-glob .eslintrc \
+                    --exclude-glob .eslintignore --exclude-glob .nvmrc \
+                    --exclude-glob package.json --exclude-glob package-lock.json \
+                    ./ $PLUGIN_SOURCE
+                  quit
+                "
 
             - name: Atomic swap directories
               run: |
-                # Move existing plugin to backup (no-op on first deploy)
-                lftp -u "$SFTP_USERNAME,$SFTP_PASSWORD" sftp://sftp.wp.com -e "set sftp:connect-program 'ssh -o StrictHostKeyChecking=no'; set cmd:interactive no; mv $PLUGIN_DEST $PLUGIN_BACKUP; quit" || true
-                # Copy uploads dir to plugin dir via runner (mv often fails across remote dirs on SFTP)
-                lftp -u "$SFTP_USERNAME,$SFTP_PASSWORD" sftp://sftp.wp.com -e "
-                  set sftp:connect-program 'ssh -o StrictHostKeyChecking=no'
+                # The new build is already beside the live plugin, so deployment requires only two
+                # directory renames. WordPress never sees a partially uploaded plugin directory.
+                lftp -u "$SFTP_USERNAME,$SFTP_PASSWORD" sftp://sftp.wp.com -e "set sftp:connect-program 'ssh -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519'; set cmd:interactive no; rm -rf $PLUGIN_BACKUP; quit" || true
+                # Restore the backup if the new directory cannot be moved into place.
+                if ! lftp -u "$SFTP_USERNAME,$SFTP_PASSWORD" sftp://sftp.wp.com -e "
+                  set sftp:connect-program 'ssh -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519'
                   set cmd:interactive no
-                  lcd /tmp
-                  mirror $PLUGIN_SOURCE plugin-deploy
-                  mirror -R plugin-deploy $PLUGIN_DEST
-                  rm -rf $PLUGIN_SOURCE
+                  set cmd:fail-exit yes
+                  mv $PLUGIN_DEST $PLUGIN_BACKUP
+                  mv $PLUGIN_SOURCE $PLUGIN_DEST
                   quit
-                "
+                "; then
+                  lftp -u "$SFTP_USERNAME,$SFTP_PASSWORD" sftp://sftp.wp.com -e "
+                    set sftp:connect-program 'ssh -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519'
+                    set cmd:interactive no
+                    mv $PLUGIN_BACKUP $PLUGIN_DEST
+                    quit
+                  " || true
+                  exit 1
+                fi
                 # Remove backup (ignore error)
-                lftp -u "$SFTP_USERNAME,$SFTP_PASSWORD" sftp://sftp.wp.com -e "set sftp:connect-program 'ssh -o StrictHostKeyChecking=no'; set cmd:interactive no; rm -rf $PLUGIN_BACKUP; quit" || true
+                lftp -u "$SFTP_USERNAME,$SFTP_PASSWORD" sftp://sftp.wp.com -e "set sftp:connect-program 'ssh -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519'; set cmd:interactive no; rm -rf $PLUGIN_BACKUP; quit" || true
